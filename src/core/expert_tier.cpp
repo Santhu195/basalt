@@ -40,6 +40,10 @@ namespace basalt::core {
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    if (ram_backing_.joinable()) {   // a start that failed before land_ram()
+        ram_backing_stop_ = true;
+        ram_backing_.join();
+    }
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
@@ -674,9 +678,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!load_ram(reads, err)) return false;
     // Host VMM spans physically commit RAM during load_ram(), so the OS already deducts them from subsequent
     // free-RAM readings; leave only uncommitted bytes in planned_ram_bytes so later split tiers do not double-count.
+    // A tier that is backed beside the reads is the start's only one.
     uint64_t committed_vmm = 0;
-    for (const core::RamAllocation& a : ram_allocations_)
-        if (a.allocation_pinned()) committed_vmm += a.capacity();
+    if (!ram_backing_.joinable())
+        for (const core::RamAllocation& a : ram_allocations_)
+            if (a.allocation_pinned()) committed_vmm += a.capacity();
     const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
