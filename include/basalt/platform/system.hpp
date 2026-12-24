@@ -43,6 +43,13 @@ bool leave_background_priority();
 /// Request the lowest best-effort I/O priority for the calling thread on Linux.
 void low_priority_thread_io();
 
+/// Gives this process its own row in Windows' battery usage (Settings > System > Power & battery), named by the
+/// program's version block. Windows lists a process there only if it has a visible top-level window, and adds the
+/// energy of a windowless one to "System". The window is 1x1, cloaked (never drawn) and a tool window (no taskbar
+/// button, not in Alt+Tab); a thread of its own keeps its messages answered until the process ends. False where the
+/// window could not be made and on every other OS, where there is nothing to do.
+bool show_in_battery_usage();
+
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
