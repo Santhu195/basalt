@@ -36,6 +36,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::core {
@@ -737,6 +738,10 @@ private:
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;
+    uint8_t* ram_range_ = nullptr;          ///< the addresses reserved for all of them, under host VMM
+    uint64_t ram_range_bytes_ = 0;
+    std::thread ram_backing_;               ///< backs ram_allocations_ beside the start's reads, until land_ram()
+    std::atomic<bool> ram_backing_stop_{false};
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
