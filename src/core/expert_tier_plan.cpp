@@ -971,10 +971,7 @@ void ExpertTier::grow_start() {
 
 bool ExpertTier::grow_finish() { return finish_bulk(); }
 
-void ExpertTier::grow() {
-    grow_start();
-    grow_finish();
-}
+void ExpertTier::grow() { grow_start(); grow_finish(); }
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
