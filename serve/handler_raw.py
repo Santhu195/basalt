@@ -6,6 +6,7 @@ import itertools
 import json
 import time
 import uuid
+from contextlib import closing
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
@@ -17,6 +18,7 @@ from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.protocol import InputStream, StreamingInput
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens
+from serve.handler_pages import abort_sse
 
 
 def stream_request(handler):
@@ -198,15 +200,16 @@ class RawRoutes:
 
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
-                    text.append(x)
-                    yield x, None
-                elif kind == "ping":
-                    yield None, None
-                elif kind == "done":
-                    yield None, (x, "".join(text))
+            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                          live=self.live, pin_session=self._pin_session())) as inference:
+                for kind, x in inference:
+                    if kind == "piece":
+                        text.append(x)
+                        yield x, None
+                    elif kind == "ping":
+                        yield None, None
+                    elif kind == "done":
+                        yield None, (x, "".join(text))
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
@@ -231,10 +234,10 @@ class RawRoutes:
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
         stream_gen = primed(pieces(), prompt_text)
-        self._sse()
         head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
         tail = suffix if echo and suffix else ""
         try:
+            self._sse()
             for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
@@ -251,7 +254,9 @@ class RawRoutes:
                     self.wfile.write(b": keep-alive\n\n")
                 self.wfile.flush()
         except OSError:
+            abort_sse(self)
             cancel.set()
+        finally:
             stream_gen.close()
 
     def _completions_stream(self, req, lines):
@@ -275,7 +280,7 @@ class RawRoutes:
         self.svc.load()
         cancel = self._client_cancel()
         inp = InputStream()
-        inp.feed(_chunks_of(lines))
+        self._start_body_feed(inp, _chunks_of(lines))
         gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
                                   live=self.live, pin_session=self._pin_session())
         try:
@@ -284,7 +289,10 @@ class RawRoutes:
             else:
                 self._json(200, self._session_answer(gen))
         finally:
-            inp.cancel()                                  # the pump stops at its next push: the session is over
+            try:
+                inp.cancel()                              # the pump stops at its next push: the session is over
+            finally:
+                gen.close()
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
@@ -313,6 +321,7 @@ class RawRoutes:
                     self.wfile.write(b"data: " + json.dumps({"done": x}).encode() + b"\n\ndata: [DONE]\n\n")
                 self.wfile.flush()
         except OSError:
+            abort_sse(self)
             cancel.set()                                  # the client left mid-session: the engine hears STOP
 
     def _session_answer(self, gen):
@@ -397,8 +406,8 @@ class RawRoutes:
                              session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
             prompt_text,
         )
-        self._sse()
         try:
+            self._sse()
             for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
@@ -411,7 +420,9 @@ class RawRoutes:
                                                              "finish_reason": x["finish"]}).encode() + b"\n\n")
                 self.wfile.flush()
         except OSError:
+            abort_sse(self)
             cancel.set()
+        finally:
             stream_gen.close()
 
     def _tokenize(self, req):

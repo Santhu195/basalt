@@ -1,6 +1,8 @@
 """POST /v1/completions/stream over real HTTP: the NDJSON body streams into the session while the producer
 still sends, the answer comes back as SSE events (pieces, chunk boundaries, the session's done, [DONE]),
 stream:false answers the whole session as one JSON object, and the refusals are the request's own."""
+import contextlib
+import http.client
 import json
 import socket
 import time
@@ -54,8 +56,8 @@ class StreamSession(unittest.TestCase):
 
     def post(self, body: bytes, chunked=True, headers=None, *, parts=(), pauses=()):
         """The request over a raw socket (urllib cannot frame a chunked body): `body`, or `parts` sent in
-        steps with `pauses`' seconds between them. Reads the answer until the server closes it, and returns
-        (status, headers, the body after the headers)."""
+        steps with `pauses`' seconds between them. Reads the framed HTTP answer and returns
+        (status, headers, decoded body)."""
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=15)
         try:
             head = ["POST /v1/completions/stream HTTP/1.1", f"Host: 127.0.0.1:{self.port}",
@@ -75,19 +77,10 @@ class StreamSession(unittest.TestCase):
                     sock.sendall(piece)
             if chunked:
                 sock.sendall(b"0\r\n\r\n")
-            data = b""
-            while True:
-                piece = sock.recv(65536)
-                if not piece:
-                    break
-                data += piece
-            blob, _, rest = data.partition(b"\r\n\r\n")
-            status = int(blob.split(b" ")[1])
-            headers = {}
-            for line in blob.split(b"\r\n")[1:]:
-                name, _, value = line.partition(b": ")
-                headers[name.decode().lower()] = value.decode()
-            return status, headers, rest
+            with contextlib.closing(http.client.HTTPResponse(sock)) as resp:
+                resp.begin()
+                headers = {name.lower(): value for name, value in resp.getheaders()}
+                return resp.status, headers, resp.read()
         finally:
             sock.close()
 

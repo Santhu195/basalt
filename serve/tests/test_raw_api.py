@@ -525,7 +525,7 @@ class RawStreamPriming(RawApi):
 
         class _BrokenWriter(io.BytesIO):
             def write(self, b):
-                if b.startswith(b"data: "):
+                if b"data: " in b:
                     raise BrokenPipeError("client gone")
                 return super().write(b)
 

@@ -11,6 +11,7 @@ import threading
 import time
 
 from serve.engine.process import WakeEvent
+from serve.protocol import StreamCancelled, StreamClosed
 
 
 def _client_gone(sock) -> bool:
@@ -73,6 +74,29 @@ _UNREAD_BACKOFF_S = 0.5                             # wait before re-peeking a s
 # authentication and a client has no reason to send them slowly; the per-read deadline (handler.HTTP_BODY_S) alone
 # lets one that sends a byte per read hold its thread for as long as it likes.
 HTTP_HEAD_S = 30.0
+CLOSE_DRAIN_S = 0.5
+CLOSE_DRAIN_MAX = 64 << 10
+
+
+_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]+")
+
+
+def _parse_chunk_size(line: bytes) -> int:
+    if not line.endswith(b"\r\n"):
+        raise BadBody(400, "malformed chunked request body")
+    head, sep, _ = line[:-2].partition(b";")
+    if sep:
+        head = head.rstrip(b" \t")
+    if not _CHUNK_SIZE_RE.fullmatch(head):
+        raise BadBody(400, "malformed chunk size in the request body")
+    return int(head, 16)
+
+
+def _header_values(headers, name: str) -> list[str]:
+    if hasattr(headers, "get_all"):
+        return headers.get_all(name) or []
+    val = headers.get(name)
+    return [] if val is None else [val]
 
 
 class _Deadline(io.RawIOBase):
@@ -112,13 +136,134 @@ def body_reading(shared):
 
         def _chunked(self) -> bool:
             """The body is sent as Transfer-Encoding: chunked (it wins over a Content-Length, RFC 9112)."""
-            te = self.headers.get("Transfer-Encoding", "") or ""
-            return te.split(",")[-1].strip().lower() == "chunked"
+            raw_te = _header_values(self.headers, "Transfer-Encoding")
+            if not raw_te:
+                return False
+            codings = [tok.strip().lower() for val in raw_te for tok in val.split(",") if tok.strip()]
+            if codings != ["chunked"]:
+                self.close_connection = True
+                raise BadBody(400, "unsupported Transfer-Encoding")
+            if _header_values(self.headers, "Content-Length") or getattr(self, "request_version", "HTTP/1.1") < "HTTP/1.1":
+                self.close_connection = True
+            return True
+
+        def _content_length(self) -> int:
+            raw_vals = [
+                part.strip()
+                for val in _header_values(self.headers, "Content-Length")
+                for part in val.split(",")
+            ]
+            if not raw_vals:
+                return 0
+            parsed = set()
+            for raw in raw_vals:
+                if not raw or not raw.isascii() or not raw.isdigit():
+                    self.close_connection = True
+                    raise BadBody(400, "invalid Content-Length")
+                try:
+                    parsed.add(int(raw))
+                except ValueError:
+                    self.close_connection = True
+                    raise BadBody(400, "invalid Content-Length") from None
+            if len(parsed) > 1:
+                self.close_connection = True
+                raise BadBody(400, "conflicting Content-Length")
+            return next(iter(parsed))
+
+        def _has_request_body(self) -> bool:
+            return bool(_header_values(self.headers, "Transfer-Encoding") or _header_values(self.headers, "Content-Length"))
 
         def setup(self):
             """The request's reads carry the head's deadline until its headers are in (parse_request)."""
             super().setup()
             self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, time.monotonic() + HTTP_HEAD_S))
+
+        def _start_body_feed(self, inp, source) -> None:
+            lock = threading.Lock()
+            state = [False, False]
+            rfile = self.rfile
+
+            def pump():
+                try:
+                    for item in source:
+                        try:
+                            inp.push(item)
+                        except (StreamClosed, StreamCancelled):
+                            return
+                    inp.close()
+                except BaseException as exc:
+                    inp._fail(exc)
+                finally:
+                    try:
+                        source.close()
+                    finally:
+                        with lock:
+                            state[0] = True
+                            close_rfile = state[1]
+                        if close_rfile:
+                            try:
+                                if not rfile.closed:
+                                    rfile.close()
+                            except OSError:
+                                pass
+
+            thread = threading.Thread(target=pump, daemon=True, name="input-feed")
+            self._feed_state = (thread, lock, state)
+            thread.start()
+
+        def finish(self):
+            feed_state = getattr(self, "_feed_state", None)
+            self._feed_state = None
+            rfile_handed_off = False
+            try:
+                if not self.wfile.closed:
+                    try:
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                sock = getattr(self, "connection", None)
+                shut_ok = False
+                if sock is not None and hasattr(sock, "shutdown"):
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                        shut_ok = True
+                    except (OSError, AttributeError):
+                        pass
+                deadline = time.monotonic() + CLOSE_DRAIN_S if (shut_ok or feed_state is not None) else 0.0
+                if feed_state is not None:
+                    thread, lock, state = feed_state
+                    if thread.is_alive():
+                        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                    with lock:
+                        if not state[0] and thread.is_alive():
+                            state[1] = True
+                            rfile_handed_off = True
+                if shut_ok and not rfile_handed_off:
+                    try:
+                        drained = 0
+                        while drained < CLOSE_DRAIN_MAX:
+                            left = deadline - time.monotonic()
+                            if left <= 0:
+                                break
+                            sock.settimeout(left)
+                            chunk = sock.recv(min(4096, CLOSE_DRAIN_MAX - drained))
+                            if not chunk:
+                                break
+                            drained += len(chunk)
+                    except (OSError, AttributeError):
+                        pass
+            finally:
+                try:
+                    if not self.wfile.closed:
+                        self.wfile.close()
+                except OSError:
+                    pass
+                if not rfile_handed_off:
+                    try:
+                        if not self.rfile.closed:
+                            self.rfile.close()
+                    except OSError:
+                        pass
 
         def parse_request(self):
             try:
@@ -148,15 +293,7 @@ def body_reading(shared):
             read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
             parts, total = [], 0
             while True:
-                line = self._readline(1025)
-                if not line.endswith(b"\n"):
-                    raise BadBody(400, "malformed chunked request body")
-                try:
-                    size = int(line.split(b";", 1)[0].strip(), 16)
-                except ValueError:
-                    raise BadBody(400, "malformed chunk size in the request body") from None
-                if size < 0:
-                    raise BadBody(400, "malformed chunk size in the request body")
+                size = _parse_chunk_size(self._readline(1025))
                 if size == 0:
                     for i in range(65):                      # at most 64 trailer fields and the terminator
                         trailer = self._readline(8193)
@@ -187,12 +324,7 @@ def body_reading(shared):
             limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
             if self._chunked():
                 return self._read_chunked(limit)
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                raise BadBody(400, "invalid Content-Length") from None
-            if length < 0:
-                raise BadBody(400, "invalid Content-Length")
+            length = self._content_length()
             if length > limit:
                 self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
@@ -210,6 +342,7 @@ def body_reading(shared):
             bytes in - and a last line without its newline is yielded too; a trailing carriage return is
             dropped. The first line read marks the body: a drain after this point has nothing left to read."""
             self._body_read = True
+            self._body_done = False
             limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
             seen = 0                                   # bytes read so far, the framing's size checks count on it
 
@@ -217,15 +350,7 @@ def body_reading(shared):
                 nonlocal seen
                 if self._chunked():
                     while True:
-                        line = self._readline(1025)
-                        if not line.endswith(b"\n"):
-                            raise BadBody(400, "malformed chunked request body")
-                        try:
-                            size = int(line.split(b";", 1)[0].strip(), 16)
-                        except ValueError:
-                            raise BadBody(400, "malformed chunk size in the request body") from None
-                        if size < 0:
-                            raise BadBody(400, "malformed chunk size in the request body")
+                        size = _parse_chunk_size(self._readline(1025))
                         if size == 0:
                             for i in range(65):          # at most 64 trailer fields and the terminator
                                 trailer = self._readline(8193)
@@ -248,12 +373,7 @@ def body_reading(shared):
                         if self._read(2) != b"\r\n":
                             raise BadBody(400, "malformed chunked request body")
                 else:
-                    try:
-                        length = int(self.headers.get("Content-Length", 0))
-                    except ValueError:
-                        raise BadBody(400, "invalid Content-Length") from None
-                    if length < 0:
-                        raise BadBody(400, "invalid Content-Length")
+                    length = self._content_length()
                     if length > limit:
                         self.close_connection = True
                         raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
@@ -274,6 +394,7 @@ def body_reading(shared):
                     yield line[:-1] if line.endswith(b"\r") else line
             if buf:
                 yield buf
+            self._body_done = True
 
         def _is_json_content_type(self) -> bool:
             return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
@@ -377,6 +498,8 @@ def body_reading(shared):
                             cancel.set()
                         return
 
-            threading.Thread(target=watch, daemon=True, name="client-watch").start()
+            watch_thread = threading.Thread(target=watch, daemon=True, name="client-watch")
+            watch_thread.start()
+            self._watch_thread = watch_thread
 
     return BodyReading

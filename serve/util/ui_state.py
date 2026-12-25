@@ -3,6 +3,8 @@ import json
 import threading
 import time
 
+from serve.handler_pages import abort_sse
+
 
 class UIState:
     def __init__(self, router):
@@ -77,12 +79,12 @@ def stream_state(handler, state, edits: bool = False):
         return
     got_timeout = False
     try:
+        handler.close_connection = True
         timeout = handler.connection.gettimeout()
         got_timeout = True
         state.start()
         handler.connection.settimeout(5)
         handler._sse()
-        handler.close_connection = True
         version = 0
         while not state.stop.is_set():
             with state.cv:
@@ -94,7 +96,7 @@ def stream_state(handler, state, edits: bool = False):
             handler.wfile.write(frame or b": heartbeat\n\n")
             handler.wfile.flush()
     except OSError:
-        pass
+        abort_sse(handler)
     finally:
         try:
             if got_timeout:

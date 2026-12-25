@@ -3,6 +3,8 @@ import json
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from serve.handler_pages import abort_sse
+
 
 def stream_logs(handler, logs):
     query = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
@@ -19,11 +21,11 @@ def stream_logs(handler, logs):
         return
     got_timeout = False
     try:
+        handler.close_connection = True
         timeout = handler.connection.gettimeout()
         got_timeout = True
         handler.connection.settimeout(5)
         handler._sse()
-        handler.close_connection = True
         instance = query.get("instance", [None])[0]
         initial, heartbeat = True, time.monotonic()
         while not handler.server.log_stop.is_set():
@@ -39,7 +41,7 @@ def stream_logs(handler, logs):
                 heartbeat = time.monotonic()
             handler.server.log_stop.wait(.2)
     except OSError:
-        pass
+        abort_sse(handler)
     finally:
         try:
             if got_timeout:
