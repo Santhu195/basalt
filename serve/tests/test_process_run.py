@@ -26,6 +26,14 @@ for line in sys.stdin:
         print("ERR old child", flush=True)
     elif line.startswith("GEN "):
         print("T 7", flush=True)
+    elif line.startswith("PROMPTI "):
+        print("PROMPT 1 1", flush=True)
+    elif line.startswith("PMATCH "):
+        print("PMATCH 1 0:0 0:0", flush=True)
+    elif line.startswith("BGEN "):
+        print("DONE 0 1 1 0 length")
+        print("BADM 0 2")
+        print("BT 0 7 8", flush=True)
     else:
         print("TRACE " + line.strip(), flush=True)
 """
@@ -108,6 +116,65 @@ class ProcessRunTest(unittest.TestCase):
         with self.assertRaises(EngineDied):
             next(reply)
         self.assertEqual(e.lines.get(timeout=5), "T 7\n")
+
+    def test_old_slot_cannot_yield_a_buffered_token_or_stop_the_replacement(self):
+        self.headers.insert(0, "INFO batch_slots=2 continuous=1")
+        e = self.engine
+        for when in ("between tokens", "before cancel", "during cancel"):
+            with self.subTest(when=when):
+                self.start()
+                cancel = threading.Event()
+                reply = e.generate([1], 3, {}, cancel)
+                self.assertEqual(next(reply), 7)
+                send = e._send
+
+                def restart_before_write(*args, **kwargs):
+                    self.start()
+                    return send(*args, **kwargs)
+
+                if when != "during cancel":
+                    self.start()
+                if when != "between tokens":
+                    cancel.set()
+                with mock.patch.object(e, "_send", restart_before_write if when == "during cancel" else send):
+                    with self.assertRaises(EngineDied):
+                        next(reply)
+                send("ping")
+                self.assertEqual(e.trace_q.get(timeout=5), "TRACE ping\n")
+
+    def test_cancel_finishing_after_a_restart_cannot_free_the_new_slot(self):
+        self.headers.insert(0, "INFO batch_slots=2 continuous=1")
+        e = self.engine
+        caller = threading.current_thread()
+        restart = self.start
+
+        class Handoff(threading.Condition):
+            armed = False
+            replacement = None
+
+            def __enter__(self):
+                if self.armed and threading.current_thread() is caller and e.slot_held[0]:
+                    self.armed = False              # restart just before the old request takes the lock
+                    restart()
+                    self.replacement = e.generate([2], 3, {}, threading.Event())
+                    next(self.replacement)
+                return super().__enter__()
+
+        e.slot_cv = Handoff()
+        self.start()
+        cancel = threading.Event()
+        old = e.generate([1], 3, {}, cancel)
+        self.assertEqual(next(old), 7)
+        cancel.set()
+        e.slot_q[0].put("BDONE 0 2 cancel\n")
+        e.slot_cv.armed = True
+        self.assertEqual(list(old), [])
+        self.assertIsNotNone(e.slot_cv.replacement)
+        try:
+            self.assertEqual(e.slot_busy, [True, False])
+        finally:
+            e.slot_q[0].put("BDONE 0 2 cancel\n")
+            e.slot_cv.replacement.close()
 
     def test_control_commands_cannot_cross_a_restart_between_drain_and_send(self):
         e = self.engine
