@@ -208,7 +208,7 @@ class OverHttp(unittest.TestCase):
             raw = b""
             while chunk := s.recv(65536):
                 raw += chunk
-        self.assertTrue(raw.startswith(b"HTTP/1.0 200"), raw[:40])
+        self.assertTrue(raw.startswith(b"HTTP/1.1 200"), raw[:40])
 
     def test_allowed_hosts_and_wildcard(self):
         self.start(allowed_hosts=["host.example.com", ".home.arpa"])
@@ -389,14 +389,14 @@ class OverHttp(unittest.TestCase):
                            f"Content-Type: application/json\r\nOrigin: http://evil.example.com\r\n"
                            f"Content-Length: 100000000\r\n\r\n").encode())
                 head = s.recv(4096)
-            self.assertTrue(head.startswith(b"HTTP/1.0 403"), (path, head[:80]))
+            self.assertTrue(head.startswith(b"HTTP/1.1 403"), (path, head[:80]))
             # oversized control body gets 413
             with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
                 s.sendall((f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
                            f"Content-Type: application/json\r\n"
                            f"Content-Length: {CONTROL_BODY_MAX + 1}\r\n\r\n").encode())
                 head = s.recv(4096)
-            self.assertTrue(head.startswith(b"HTTP/1.0 413"), (path, head[:80]))
+            self.assertTrue(head.startswith(b"HTTP/1.1 413"), (path, head[:80]))
 
     def test_html_pages_name_who_may_frame_them(self):
         # a foreign site must not frame the page (its buttons load, unload and reset the server); the server's own

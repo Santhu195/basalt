@@ -15,6 +15,7 @@ like any request; the session's place is held by its KV, not by the FIFO.
 from __future__ import annotations
 
 import threading
+from contextlib import closing
 from typing import Iterator
 
 from serve.prompt import CTX_SLACK, PromptText
@@ -91,15 +92,16 @@ class ServiceStream:
             reply: list[str] = []
             gen_ids: list[int] = []
             chunk_done = None
-            for rkind, rx in self.run_raw(prompt_obj, cap, chunk_sampling, cancel, session=session, live=live,
-                                          pin_session=pin_session, generated=gen_ids):
-                if rkind == "done":
-                    chunk_done = rx
-                    yield "chunk", (index, rx)
-                else:
-                    if rkind == "piece":
-                        reply.append(rx)
-                    yield rkind, rx
+            with closing(self.run_raw(prompt_obj, cap, chunk_sampling, cancel, session=session, live=live,
+                                      pin_session=pin_session, generated=gen_ids)) as inference:
+                for rkind, rx in inference:
+                    if rkind == "done":
+                        chunk_done = rx
+                        yield "chunk", (index, rx)
+                    else:
+                        if rkind == "piece":
+                            reply.append(rx)
+                        yield rkind, rx
             if mode == "text":
                 context += "".join(reply)      # the session's context holds what the model wrote, as in
                                                # vLLM's resumable request: the next chunk reads after it

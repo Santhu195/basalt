@@ -14,6 +14,49 @@ from serve.security import may_save, on_this_machine, own_page
 from serve.startup import RETRY_AFTER_S
 
 
+class _ChunkedWriter:
+    def __init__(self, raw):
+        self.raw = raw
+        self.failed = False
+
+    def write(self, data):
+        payload = bytes(data)
+        if not payload:
+            return 0
+        try:
+            self.raw.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+            return len(payload)
+        except OSError:
+            self.failed = True
+            raise
+
+    def flush(self):
+        if self.failed:
+            return
+        try:
+            self.raw.flush()
+        except OSError:
+            self.failed = True
+            raise
+
+    def finish(self):
+        if self.failed:
+            return
+        try:
+            self.raw.write(b"0\r\n\r\n")
+            self.raw.flush()
+        except OSError:
+            self.failed = True
+            raise
+
+
+def abort_sse(handler) -> None:
+    handler.close_connection = True
+    writer = getattr(handler, "_chunked_writer", None)
+    if writer is not None:
+        writer.failed = True
+
+
 CONFIG_ROUTES = {
     "/api/config/read": "the config can be read",
     "/api/config/check": "a config can be checked",
@@ -123,17 +166,18 @@ def page_routes(router, shared):
 
         def _control_body(self) -> bool:
             """Read the unused body before replying so the client sees no TCP reset."""
-            chunked = self._chunked()
-            length = 0
-            if not chunked:
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                except ValueError:
-                    self._json(400, {"error": {"message": "invalid Content-Length"}})
-                    return False
-                if not 0 <= length <= CONTROL_BODY_MAX:
-                    self._json(413, {"error": {"message": "control request body is limited to 64 KiB"}})
-                    return False
+            self._body_read = True
+            try:
+                chunked = self._chunked()
+                length = 0 if chunked else self._content_length()
+            except BadBody as e:
+                self.close_connection = True
+                self._json(e.status, {"error": {"message": str(e)}})
+                return False
+            if not chunked and length > CONTROL_BODY_MAX:
+                self.close_connection = True
+                self._json(413, {"error": {"message": "control request body is limited to 64 KiB"}})
+                return False
             timeout = self.connection.gettimeout()
             try:
                 self.connection.settimeout(2.0)
@@ -193,12 +237,24 @@ def page_routes(router, shared):
             if self.sse_open:
                 return
             self.sse_open = True
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")   # proxies pass each event at once
-            self._cors()
-            self.end_headers()
+            chunked = getattr(self, "request_version", "HTTP/1.0") >= "HTTP/1.1"
+            if not chunked:
+                self.close_connection = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")   # proxies pass each event at once
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                self._cors()
+                self.end_headers()
+            except OSError:
+                self.close_connection = True
+                raise
+            if chunked:
+                self._chunked_writer = _ChunkedWriter(self.wfile)
+                self.wfile = self._chunked_writer
 
         def _unknown_model(self, path, name):
             """404 for a name that serves nothing, or no name where several models are configured, in the shape of the

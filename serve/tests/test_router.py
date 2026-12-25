@@ -480,7 +480,7 @@ class Turns(Base):
                       headers={"Content-Type": "application/json"})
             r = c.getresponse()
             self.assertEqual(r.status, 200)
-            self.assertEqual(r.fp.readline(), b": keep-alive\n")
+            self.assertEqual(r.readline(), b": keep-alive\n")
             self.engines["A"].release.set()
             body = r.read().decode()
             c.close()
@@ -608,7 +608,7 @@ class FailedLoad(Base):
                 conns.append((path, c, c.getresponse()))
             for _, _, r in conns:
                 self.assertEqual(r.status, 200)
-                self.assertEqual(r.fp.readline(), b": keep-alive\n")
+                self.assertEqual(r.readline(), b": keep-alive\n")
             self.engines["A"].release.set()
             first.join(10)
             for path, c, r in conns:

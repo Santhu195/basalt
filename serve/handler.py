@@ -27,9 +27,10 @@ from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
-from serve.handler_body import BadBody, _json_object, body_reading
+from serve import handler_body
+from serve.handler_body import BadBody, _header_values, _json_object, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, abort_sse, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
@@ -136,9 +137,12 @@ def starting_guard(method):
     """A route that needs a model the server has not registered yet answers 503 with Retry-After."""
     def guarded(self):
         try:
-            return method(self)
+            out = method(self)
         except ServerStarting as e:
             self._starting(e)
+            out = None
+        self._route_done = True
+        return out
     return guarded
 
 
@@ -157,16 +161,24 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     shared = router.shared                                  # the settings every model shares
 
     class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.1"
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
         disable_nagle_algorithm = True                      # streamed events go at once: no waiting for a coalesced segment
 
+        close_connection = False
         watch_done = None                                   # stops this request's disconnect watcher
         cancel = None                                       # set when the client left
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
+        svc = None
+        _body_read = False
+        _body_done = True
+        _route_done = False
+        _chunked_writer = None
+        _watch_thread = None
+        _feed_state = None
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -199,9 +211,65 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def end_headers(self):
             """A chat response names its request id."""
-            if self.live is not None:
-                self.send_header("X-Request-Id", self.live.id)
+            buf = getattr(self, "_headers_buffer", ())
+            interim = bool(buf and len(parts := buf[0].split(b" ", 2)) >= 2 and parts[1].startswith(b"1"))
+            if not interim:
+                if self.live is not None:
+                    self.send_header("X-Request-Id", self.live.id)
+                if self.close_connection and not any(line.lower().startswith(b"connection:") for line in buf):
+                    self.send_header("Connection", "close")
             super().end_headers()
+
+        def _reset_request(self) -> None:
+            self.watch_done = None
+            self.cancel = None
+            self.turn = None
+            self.sse_open = False
+            self.live = None
+            self.svc = None
+            self._body_read = False
+            self._body_done = True
+            self._route_done = False
+            self._chunked_writer = None
+            self._watch_thread = None
+            self._feed_state = None
+
+        def handle_one_request(self):
+            self._reset_request()
+            raw_r = getattr(self.rfile, "raw", None)
+            if raw_r is not None and hasattr(raw_r, "deadline") and raw_r.deadline is None:
+                raw_r.deadline = time.monotonic() + handler_body.HTTP_HEAD_S
+            completed = False
+            try:
+                super().handle_one_request()
+                completed = True
+            finally:
+                if raw_r is not None and hasattr(raw_r, "deadline"):
+                    raw_r.deadline = None
+                cancelled = self.cancel is not None and self.cancel.is_set()
+                if cancelled:
+                    self.close_connection = True
+                if not self._body_done:
+                    self.close_connection = True
+                log_stop = getattr(self.server, "log_stop", None)
+                if log_stop is not None and log_stop.is_set():
+                    self.close_connection = True
+                writer = self._chunked_writer
+                if writer is not None:
+                    self._chunked_writer = None
+                    try:
+                        if completed and self._route_done and not writer.failed:
+                            writer.finish()
+                        else:
+                            self.close_connection = True
+                    except OSError:
+                        self.close_connection = True
+                    finally:
+                        self.wfile = writer.raw
+                elif self.sse_open and not (completed and self._route_done):
+                    self.close_connection = True
+                self.live = None
+                self.svc = None
 
         def _open_live(self, rid: str, req: dict, session=None) -> None:
             """Register this request under its response id (and the client's x-client-request-id) for answer now."""
@@ -209,14 +277,36 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
-            if not super().parse_request():
+            log_stop = getattr(self.server, "log_stop", None)
+            if log_stop is not None and log_stop.is_set():
+                self.close_connection = True
                 return False
-            host = self.headers.get("Host")
+            if not super().parse_request():
+                self.close_connection = True
+                return False
+            conn_tokens = {
+                tok.strip().lower()
+                for val in _header_values(self.headers, "Connection")
+                for tok in val.split(",")
+                if tok.strip()
+            }
+            if "close" in conn_tokens:
+                self.close_connection = True
+            elif "keep-alive" in conn_tokens and self.protocol_version >= "HTTP/1.1":
+                self.close_connection = False
+            hosts = _header_values(self.headers, "Host")
+            if self.request_version >= "HTTP/1.1" and len(hosts) != 1:
+                self.close_connection = True
+                self._json(400, {"error": {"type": "invalid_request_error",
+                                           "message": "HTTP/1.1 requires a single Host header"}})
+                return False
+            host = hosts[0] if hosts else None
             if shared.api_key or host_allowed(host, shared.host_names, "*" in shared.allowed_hosts):
                 return True
             print(f"[server] error: refused Host {host!r} from {self.client_address[0]} "
                   f"(--api-key KEY, or --allowed-host)",
                   flush=True)
+            self.close_connection = True
             self._json(403, {"error": {"type": "forbidden", "message":
                              f"Host {host!r} is not allowed (DNS rebinding protection). Reaching the server under this "
                              f"name on purpose? Start the server with --allowed-host NAME, "
@@ -233,11 +323,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                   [*shared.trusted_origins, *shared.cors_origins]) and not self._split_page(origin):
                 print(f"[server] error: refused a request from web page {origin!r} "
                       f"(--api-key KEY, --allowed-host, --cors-origin)", flush=True)
+                self._drain_body()
                 self._json(403, {"error": {"type": "forbidden", "message":
                                  f"web pages of {origin} may not use this server without an API key; start the server with --api-key KEY, "
                                  f"or add the page's host with --allowed-host (or its origin with --cors-origin)"}})
                 return True
             if not self._is_json_content_type():
+                self._drain_body()
                 self._json(415, {"error": {"message": "send application/json"}})
                 return True
             return False
@@ -309,13 +401,31 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.send_header("Access-Control-Max-Age", "600")
             self.send_header("Access-Control-Expose-Headers", "X-Request-Id")    # readable by a page's script
 
+        def _discard_body(self) -> bool:
+            if not self._has_request_body():
+                return True
+            timeout = self.connection.gettimeout()
+            self.connection.settimeout(DRAIN_BODY_S)
+            self.rfile.raw.deadline = time.monotonic() + DRAIN_BODY_S
+            try:
+                self._body(limit=CONTROL_BODY_MAX)
+            except BadBody as e:
+                self.close_connection = True
+                self._json(e.status, {"error": {"message": str(e)}})
+                return False
+            finally:
+                self.rfile.raw.deadline = None
+                self.connection.settimeout(timeout)
+            return True
+
         def do_OPTIONS(self):
             # preflights carry no credentials, so no API key check
+            if not self._discard_body():
+                return
             if not _serves(request_path(self.path), surface):
                 return self._json(404, {"error": {"message": "not found"}})
             self.send_response(204)
             self._cors()
-            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def _stream_error(self, obj) -> None:
@@ -353,6 +463,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
                 return self._stream_error(obj)
+            if not self._body_done:
+                self.close_connection = True
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
@@ -361,7 +473,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(body)
 
         def _died(self, e) -> str:
             """An engine error's message; the restart hint applies while the server runs."""
@@ -408,6 +521,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         @starting_guard
         def do_GET(self):
+            if not self._discard_body():
+                return
             path = request_path(self.path)
             if not _serves(path, surface):
                 self._drain_body()
@@ -547,7 +662,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if not self._authorized():
                 return
             if (path.startswith("/v1/") or path in MODEL_PATHS) and self._foreign_page():
-                self._drain_body()
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
@@ -578,13 +692,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 except (QueueFull, QueueTimeout) as e:
                     self._queue_refused(e)
                 except ClientGone:
-                    pass
+                    self.close_connection = True
                 finally:
                     self._end_request()
                 return
             try:
                 body_limit = CONTROL_BODY_MAX if own_what is not None else None
                 if path == "/v1/completions/stream":
+                    self.close_connection = True
                     req, stream_lines = stream_request(self)     # the first NDJSON line; the rest streams in
                 else:
                     req, stream_lines = _json_object(self._body(body_limit) or b"{}"), None
@@ -824,7 +939,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             except EngineStuck as e:                         # the engine could not be ended
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
             except ClientGone:                               # it left while queued
-                pass
+                abort_sse(self)
             finally:
                 self._end_request()
 
@@ -837,8 +952,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.turn = None
             if self.watch_done is not None:
                 self.watch_done.set()
+            if self._watch_thread is not None:
+                self._watch_thread.join(timeout=0.5)
+                if self._watch_thread.is_alive():
+                    self.close_connection = True
+                self._watch_thread = None
             if self.live is not None:
                 router.live.close(self.live)
+                self.live = None
 
     return Handler
 

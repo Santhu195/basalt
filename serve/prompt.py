@@ -170,6 +170,39 @@ def tokens_known(prompt) -> bool:
     return not isinstance(prompt, PromptText) or prompt.n is not None
 
 
+class _Primed:
+    def __init__(self, events, held, later):
+        self._events = events
+        self._closed = False
+        self._gen = self._replay(held, later)
+
+    def _replay(self, held, later):
+        try:
+            yield from held
+            if later is not None:
+                raise later
+            yield from self._events
+        finally:
+            self._close_events()
+
+    def _close_events(self):
+        if not self._closed:
+            self._closed = True
+            self._events.close()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._gen)
+
+    def close(self):
+        try:
+            self._gen.close()
+        finally:
+            self._close_events()
+
+
 def primed(events, prompt):
     """`events` (a generator) advanced until a text prompt's token count is settled, so an error the count finds (a
     prompt over the context) is raised before a stream's headers go out, as it was when the server counted the
@@ -187,13 +220,4 @@ def primed(events, prompt):
         raise
     except BaseException as e:      # a dead engine and the like reach the stream as they always did
         later = e
-
-    def replay():
-        try:
-            yield from held
-            if later is not None:
-                raise later
-            yield from events
-        finally:
-            events.close()
-    return replay()
+    return _Primed(events, held, later)

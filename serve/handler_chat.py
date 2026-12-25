@@ -22,6 +22,7 @@ from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens, _clean_log_token
+from serve.handler_pages import abort_sse
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
@@ -64,9 +65,9 @@ class ChatRoutes:
                           pin_session=self._pin_session(), on_taken=commit_date), "openai"), ids)
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
-        self._sse()
         more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
+            self._sse()
             for c in chunks:
                 if c is None:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
@@ -78,12 +79,14 @@ class ChatRoutes:
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except OSError:
+            abort_sse(self)
             cancel.set()                                 # client left: stop the engine
-            chunks.close()
         except EngineDied as e:                          # mid-stream
             self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             self._json(500, {"error": {"type": "server_error", "message": str(e)}})
+        finally:
+            chunks.close()
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -172,6 +175,7 @@ class ChatRoutes:
                     self.wfile.flush()
             self.wfile.flush()
         except OSError:
+            abort_sse(self)
             cancel.set()                                 # client left: stop the engine
         except EngineDied as e:                          # mid-stream: response.failed
             self._responses_failed(asm, 503, self._died(e), "server_error", send)
@@ -303,9 +307,9 @@ class ChatRoutes:
                               pin_session=self._pin_session(), on_taken=commit_date), "anthropic"), ids)
         if not req.get("stream"):
             return self._json(200, anthropic_collect(events))
-        self._sse()
         more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
+            self._sse()
             for item in events:
                 if item is None:
                     self.wfile.write(b": keep-alive\n\n")
@@ -318,10 +322,12 @@ class ChatRoutes:
                     self.wfile.flush()
             self.wfile.flush()
         except OSError:
+            abort_sse(self)
             cancel.set()
-            events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             self._json(503, {"type": "error", "error": {"type": "api_error", "message": self._died(e)}})
         except ValueError as e:                          # engine ERR after the stream started
             message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
             self._json(500, {"type": "error", "error": {"type": "api_error", "message": message}})
+        finally:
+            events.close()
