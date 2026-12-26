@@ -289,12 +289,6 @@ def body_reading(shared):
 
         def _start_body_feed(self, inp, source) -> None:
             lock = threading.Lock()
-<<<<<<< HEAD
-            state = [False, False]
-            rfile = self.rfile
-
-            def pump():
-=======
             done = False
             close_rfile = False
             woken = False
@@ -331,7 +325,6 @@ def body_reading(shared):
 
             def pump():
                 nonlocal done, wake_r, wake_w
->>>>>>> upstream/main
                 try:
                     for item in source:
                         try:
@@ -343,16 +336,6 @@ def body_reading(shared):
                     inp._fail(exc)
                 finally:
                     try:
-<<<<<<< HEAD
-                        source.close()
-                    finally:
-                        with lock:
-                            state[0] = True
-                            close_rfile = state[1]
-                        if close_rfile:
-                            try:
-                                if not rfile.closed:
-=======
                         close_source = getattr(source, "close", None)
                         if close_source is not None:
                             close_source()
@@ -373,16 +356,11 @@ def body_reading(shared):
                         if should_close_rfile:
                             try:
                                 if not getattr(rfile, "closed", False):
->>>>>>> upstream/main
                                     rfile.close()
                             except OSError:
                                 pass
 
             thread = threading.Thread(target=pump, daemon=True, name="input-feed")
-<<<<<<< HEAD
-            self._feed_state = (thread, lock, state)
-            thread.start()
-=======
             try:
                 thread.start()
             except BaseException:
@@ -401,20 +379,10 @@ def body_reading(shared):
             feed_state = getattr(self, "_feed_state", None)
             if feed_state is not None:
                 feed_state[1]()
->>>>>>> upstream/main
 
         def finish(self):
             feed_state = getattr(self, "_feed_state", None)
             self._feed_state = None
-<<<<<<< HEAD
-            rfile_handed_off = False
-            try:
-                if not self.wfile.closed:
-                    try:
-                        self.wfile.flush()
-                    except OSError:
-                        pass
-=======
             watch_thread = getattr(self, "_watch_thread", None)
             self._watch_thread = None
             watch_done = getattr(self, "watch_done", None)
@@ -430,7 +398,6 @@ def body_reading(shared):
                         pass
                 if watch_done is not None:
                     watch_done.set()
->>>>>>> upstream/main
                 sock = getattr(self, "connection", None)
                 shut_ok = False
                 if sock is not None and hasattr(sock, "shutdown"):
@@ -439,18 +406,6 @@ def body_reading(shared):
                         shut_ok = True
                     except (OSError, AttributeError):
                         pass
-<<<<<<< HEAD
-                deadline = time.monotonic() + CLOSE_DRAIN_S if (shut_ok or feed_state is not None) else 0.0
-                if feed_state is not None:
-                    thread, lock, state = feed_state
-                    if thread.is_alive():
-                        thread.join(timeout=max(0.0, deadline - time.monotonic()))
-                    with lock:
-                        if not state[0] and thread.is_alive():
-                            state[1] = True
-                            rfile_handed_off = True
-                if shut_ok and not rfile_handed_off:
-=======
                 has_work = shut_ok or feed_state is not None or watch_thread is not None
                 deadline = time.monotonic() + CLOSE_DRAIN_S if has_work else 0.0
                 if feed_state is not None:
@@ -464,7 +419,6 @@ def body_reading(shared):
                         watch_thread.join(timeout=max(0.0, deadline - time.monotonic()))
                     watch_alive = watch_thread.is_alive()
                 if shut_ok and not rfile_handed_off and not watch_alive:
->>>>>>> upstream/main
                     try:
                         drained = 0
                         while drained < CLOSE_DRAIN_MAX:
@@ -479,17 +433,6 @@ def body_reading(shared):
                     except (OSError, AttributeError):
                         pass
             finally:
-<<<<<<< HEAD
-                try:
-                    if not self.wfile.closed:
-                        self.wfile.close()
-                except OSError:
-                    pass
-                if not rfile_handed_off:
-                    try:
-                        if not self.rfile.closed:
-                            self.rfile.close()
-=======
                 if wfile is not None:
                     try:
                         if not getattr(wfile, "closed", False):
@@ -500,7 +443,6 @@ def body_reading(shared):
                     try:
                         if not getattr(rfile, "closed", False):
                             rfile.close()
->>>>>>> upstream/main
                     except OSError:
                         pass
 
@@ -750,12 +692,7 @@ def body_reading(shared):
                         return
 
             watch_thread = threading.Thread(target=watch, daemon=True, name="client-watch")
-<<<<<<< HEAD
-            watch_thread.start()
-            self._watch_thread = watch_thread
-=======
             self._watch_thread = watch_thread
             watch_thread.start()
->>>>>>> upstream/main
 
     return BodyReading
