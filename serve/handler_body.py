@@ -15,7 +15,7 @@ from serve.protocol import StreamCancelled, StreamClosed
 
 
 def _client_gone(sock) -> bool:
-    if sock.recv(1, socket.MSG_PEEK) == b"":
+    if sock.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)) == b"":
         return True
     # A peek keeps returning the same trailing byte even after FIN. Look behind it
     # without consuming a pipelined request or changing the socket's blocking mode.
@@ -76,7 +76,7 @@ _UNREAD_BACKOFF_S = 0.5                             # wait before re-peeking a s
 HTTP_HEAD_S = 30.0
 CLOSE_DRAIN_S = 0.5
 CLOSE_DRAIN_MAX = 64 << 10
-
+_STOP_POLL_S = 0.05
 
 _CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]+")
 
@@ -105,11 +105,15 @@ class _Deadline(io.RawIOBase):
 
     def __init__(self, raw, sock, deadline: float | None):
         self.raw, self.sock, self.deadline = raw, sock, deadline
+        self._stop = None
+
+    def set_stop(self, stop_event: threading.Event | None, stop_r=None, read_lock: threading.Lock | None = None) -> None:
+        self._stop = None if stop_event is None else (stop_event, stop_r, read_lock)
 
     def readable(self) -> bool:
         return True
 
-    def readinto(self, buffer) -> int:
+    def _read_raw(self, buffer) -> int:
         if self.deadline is None:
             return self.raw.readinto(buffer)
         left = self.deadline - time.monotonic()
@@ -121,6 +125,99 @@ class _Deadline(io.RawIOBase):
             return self.raw.readinto(buffer)
         finally:
             self.sock.settimeout(timeout)
+
+    def _wait_readable(self, stop_event: threading.Event, stop_r, wait: float | None) -> bool | None:
+        if stop_r is not None:
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(stop_r, selectors.EVENT_READ)
+                    sel.register(self.sock, selectors.EVENT_READ)
+                    events = sel.select(timeout=wait)
+            except (OSError, ValueError, TypeError):
+                events = None
+            if events is not None:
+                if not events:
+                    raise TimeoutError("timed out")
+                return not (stop_event.is_set() or any(key.fileobj is stop_r for key, _ in events))
+        end = None if wait is None else time.monotonic() + wait
+        if hasattr(select, "poll"):
+            try:
+                poller = select.poll()
+                poller.register(self.sock, select.POLLIN)
+                if stop_r is not None:
+                    poller.register(stop_r, select.POLLIN)
+                sock_fd = self.sock.fileno()
+                while not stop_event.is_set():
+                    if end is None:
+                        step_ms = int(_STOP_POLL_S * 1000) if stop_r is None else None
+                    else:
+                        left = end - time.monotonic()
+                        if left <= 0:
+                            break
+                        step_ms = max(1, int((min(_STOP_POLL_S, left) if stop_r is None else left) * 1000))
+                    ready = poller.poll(step_ms)
+                    if ready:
+                        if stop_event.is_set():
+                            return False
+                        return any(fd == sock_fd for fd, _ in ready) and (
+                            stop_r is None or not any(fd != sock_fd for fd, _ in ready)
+                        )
+                else:
+                    return False
+            except (OSError, ValueError, TypeError):
+                pass
+            else:
+                raise TimeoutError("timed out")
+        readers = [self.sock] if stop_r is None else [self.sock, stop_r]
+        try:
+            while not stop_event.is_set():
+                if end is None:
+                    step = _STOP_POLL_S if stop_r is None else None
+                else:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        break
+                    step = min(_STOP_POLL_S, left) if stop_r is None else left
+                ready, _, _ = select.select(readers, [], [], step)
+                if ready:
+                    if stop_event.is_set() or (stop_r is not None and stop_r in ready):
+                        return False
+                    return True
+            else:
+                return False
+        except (OSError, ValueError, TypeError):
+            return None
+        raise TimeoutError("timed out")
+
+    def readinto(self, buffer) -> int:
+        stop = self._stop
+        if stop is not None:
+            stop_event, stop_r, read_lock = stop
+            if stop_event.is_set():
+                return 0
+            timeout = self.sock.gettimeout()
+            if timeout != 0:
+                if self.deadline is not None:
+                    left = self.deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("the read deadline passed")
+                    wait = left if timeout is None else min(timeout, left)
+                else:
+                    wait = timeout
+                ready = self._wait_readable(stop_event, stop_r, wait)
+                if ready is False:
+                    return 0
+                if ready is True and read_lock is not None:
+                    with read_lock:
+                        if stop_event.is_set():
+                            return 0
+                        return self._read_raw(buffer)
+            elif read_lock is not None:
+                with read_lock:
+                    if stop_event.is_set():
+                        return 0
+                    return self._read_raw(buffer)
+        return self._read_raw(buffer)
 
     def close(self) -> None:
         try:
@@ -173,17 +270,68 @@ def body_reading(shared):
         def _has_request_body(self) -> bool:
             return bool(_header_values(self.headers, "Transfer-Encoding") or _header_values(self.headers, "Content-Length"))
 
+        _feed_state = None
+        _watch_thread = None
+        _sock_read_lock = None
+
+        def _read_lock(self) -> threading.Lock:
+            lock = self._sock_read_lock
+            if lock is None:
+                lock = threading.Lock()
+                self._sock_read_lock = lock
+            return lock
+
         def setup(self):
             """The request's reads carry the head's deadline until its headers are in (parse_request)."""
             super().setup()
+            self._sock_read_lock = threading.Lock()
             self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, time.monotonic() + HTTP_HEAD_S))
 
         def _start_body_feed(self, inp, source) -> None:
             lock = threading.Lock()
+<<<<<<< HEAD
             state = [False, False]
             rfile = self.rfile
 
             def pump():
+=======
+            done = False
+            close_rfile = False
+            woken = False
+            stop_event = threading.Event()
+            rfile = self.rfile
+            raw_r = getattr(rfile, "raw", None)
+            read_lock = self._read_lock()
+            wake_r = wake_w = None
+            if raw_r is not None and hasattr(raw_r, "set_stop"):
+                try:
+                    wake_r, wake_w = socket.socketpair()
+                except OSError:
+                    wake_r = wake_w = None
+                raw_r.set_stop(stop_event, wake_r, read_lock)
+
+            def stop():
+                nonlocal woken
+                stop_event.set()
+                with lock:
+                    if not woken and wake_w is not None:
+                        woken = True
+                        try:
+                            wake_w.send(b"\x00")
+                        except OSError:
+                            pass
+
+            def hand_off() -> bool:
+                nonlocal close_rfile
+                with lock:
+                    if not done and thread.is_alive():
+                        close_rfile = True
+                        return True
+                return False
+
+            def pump():
+                nonlocal done, wake_r, wake_w
+>>>>>>> upstream/main
                 try:
                     for item in source:
                         try:
@@ -195,6 +343,7 @@ def body_reading(shared):
                     inp._fail(exc)
                 finally:
                     try:
+<<<<<<< HEAD
                         source.close()
                     finally:
                         with lock:
@@ -203,17 +352,61 @@ def body_reading(shared):
                         if close_rfile:
                             try:
                                 if not rfile.closed:
+=======
+                        close_source = getattr(source, "close", None)
+                        if close_source is not None:
+                            close_source()
+                    finally:
+                        if raw_r is not None and hasattr(raw_r, "set_stop"):
+                            raw_r.set_stop(None, None, None)
+                        with lock:
+                            done = True
+                            should_close_rfile = close_rfile
+                            w_r, w_w = wake_r, wake_w
+                            wake_r = wake_w = None
+                        for s in (w_r, w_w):
+                            if s is not None:
+                                try:
+                                    s.close()
+                                except OSError:
+                                    pass
+                        if should_close_rfile:
+                            try:
+                                if not getattr(rfile, "closed", False):
+>>>>>>> upstream/main
                                     rfile.close()
                             except OSError:
                                 pass
 
             thread = threading.Thread(target=pump, daemon=True, name="input-feed")
+<<<<<<< HEAD
             self._feed_state = (thread, lock, state)
             thread.start()
+=======
+            try:
+                thread.start()
+            except BaseException:
+                if raw_r is not None and hasattr(raw_r, "set_stop"):
+                    raw_r.set_stop(None, None, None)
+                for s in (wake_r, wake_w):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                raise
+            self._feed_state = (thread, stop, hand_off)
+
+        def _stop_body_feed(self) -> None:
+            feed_state = getattr(self, "_feed_state", None)
+            if feed_state is not None:
+                feed_state[1]()
+>>>>>>> upstream/main
 
         def finish(self):
             feed_state = getattr(self, "_feed_state", None)
             self._feed_state = None
+<<<<<<< HEAD
             rfile_handed_off = False
             try:
                 if not self.wfile.closed:
@@ -221,6 +414,23 @@ def body_reading(shared):
                         self.wfile.flush()
                     except OSError:
                         pass
+=======
+            watch_thread = getattr(self, "_watch_thread", None)
+            self._watch_thread = None
+            watch_done = getattr(self, "watch_done", None)
+            rfile_handed_off = False
+            watch_alive = False
+            wfile = getattr(self, "wfile", None)
+            rfile = getattr(self, "rfile", None)
+            try:
+                if wfile is not None and not getattr(wfile, "closed", False):
+                    try:
+                        wfile.flush()
+                    except OSError:
+                        pass
+                if watch_done is not None:
+                    watch_done.set()
+>>>>>>> upstream/main
                 sock = getattr(self, "connection", None)
                 shut_ok = False
                 if sock is not None and hasattr(sock, "shutdown"):
@@ -229,6 +439,7 @@ def body_reading(shared):
                         shut_ok = True
                     except (OSError, AttributeError):
                         pass
+<<<<<<< HEAD
                 deadline = time.monotonic() + CLOSE_DRAIN_S if (shut_ok or feed_state is not None) else 0.0
                 if feed_state is not None:
                     thread, lock, state = feed_state
@@ -239,6 +450,21 @@ def body_reading(shared):
                             state[1] = True
                             rfile_handed_off = True
                 if shut_ok and not rfile_handed_off:
+=======
+                has_work = shut_ok or feed_state is not None or watch_thread is not None
+                deadline = time.monotonic() + CLOSE_DRAIN_S if has_work else 0.0
+                if feed_state is not None:
+                    thread, stop, hand_off = feed_state
+                    stop()
+                    if thread.is_alive():
+                        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                    rfile_handed_off = hand_off()
+                if watch_thread is not None:
+                    if watch_thread.is_alive():
+                        watch_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                    watch_alive = watch_thread.is_alive()
+                if shut_ok and not rfile_handed_off and not watch_alive:
+>>>>>>> upstream/main
                     try:
                         drained = 0
                         while drained < CLOSE_DRAIN_MAX:
@@ -253,6 +479,7 @@ def body_reading(shared):
                     except (OSError, AttributeError):
                         pass
             finally:
+<<<<<<< HEAD
                 try:
                     if not self.wfile.closed:
                         self.wfile.close()
@@ -262,6 +489,18 @@ def body_reading(shared):
                     try:
                         if not self.rfile.closed:
                             self.rfile.close()
+=======
+                if wfile is not None:
+                    try:
+                        if not getattr(wfile, "closed", False):
+                            wfile.close()
+                    except OSError:
+                        pass
+                if not rfile_handed_off and rfile is not None:
+                    try:
+                        if not getattr(rfile, "closed", False):
+                            rfile.close()
+>>>>>>> upstream/main
                     except OSError:
                         pass
 
@@ -412,6 +651,7 @@ def body_reading(shared):
             without polling, and backs off while unread bytes remain in the receive buffer."""
             done = self.watch_done = WakeEvent()
             sock = self.connection
+            read_lock = self._read_lock()
 
             def watch():
                 if done.is_set() or cancel.is_set():
@@ -441,7 +681,15 @@ def body_reading(shared):
                             return
                         if any(key.fileobj is sock for key, _ in events):
                             try:
-                                gone = _client_gone(sock)
+                                with read_lock:
+                                    if done.is_set() or cancel.is_set():
+                                        return
+                                    recheck = sel.select(timeout=0)
+                                    if any(key.fileobj is wake_r for key, _ in recheck):
+                                        return
+                                    if not any(key.fileobj is sock for key, _ in recheck):
+                                        continue
+                                    gone = _client_gone(sock)
                             except BlockingIOError:
                                 continue
                             if gone:
@@ -483,10 +731,13 @@ def body_reading(shared):
                 # Fallback if socketpair/selector is unavailable
                 while not cancel.is_set() and not done.wait(_UNREAD_BACKOFF_S):
                     try:
-                        with selectors.DefaultSelector() as probe:
-                            probe.register(sock, selectors.EVENT_READ)
-                            readable = bool(probe.select(timeout=0))
-                        gone = readable and _client_gone(sock)
+                        with read_lock:
+                            if done.is_set() or cancel.is_set():
+                                return
+                            with selectors.DefaultSelector() as probe:
+                                probe.register(sock, selectors.EVENT_READ)
+                                readable = bool(probe.select(timeout=0))
+                            gone = readable and _client_gone(sock)
                     except BlockingIOError:
                         gone = False
                     except (ConnectionError, TimeoutError):
@@ -499,7 +750,12 @@ def body_reading(shared):
                         return
 
             watch_thread = threading.Thread(target=watch, daemon=True, name="client-watch")
+<<<<<<< HEAD
             watch_thread.start()
             self._watch_thread = watch_thread
+=======
+            self._watch_thread = watch_thread
+            watch_thread.start()
+>>>>>>> upstream/main
 
     return BodyReading
