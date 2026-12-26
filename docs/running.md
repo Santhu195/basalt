@@ -63,10 +63,10 @@ Muse Glimmer accepts multiples of 2048, such as `--prompt-cache-every 4096`, so 
 Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B) require an expert cache that holds every expert. Cutting a Qwen4-exp read into parts
 can change rounding and the reply when two tokens are nearly tied.
 
-With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
+With one slot and both conversation tiers off (`--conversation-cache-mib 0 --conversation-cache-disk-mib 0`, the defaults), a request on another prefix
 moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of `--conversation-cache-min-free-mib`
 (default 2560) and `--ram-reserve-mib`. The conversation's
-next turn resumes from it.
+next turn resumes from it. The console shows this memory under **Parked in RAM** even while the RAM tier reads **off**.
 
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
