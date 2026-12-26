@@ -34,7 +34,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     cover_ = homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
-    spare_.assign((size_t) n_layers_, -1);
+    place_off_.assign((size_t) n_layers_, {});
+    free_places_.assign((size_t) n_layers_, {});
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
     ema_main_.clear();
     ema_peer_.clear();
@@ -158,47 +159,35 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     cover_ = most;
     for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
     if (cover_ <= 0 && device_home.empty()) return true;
-    ram_compact_.assign((size_t) n_layers_, 0);
-    ram_compact_span_.assign((size_t) n_layers_, 0);
-    ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
-            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
-            // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
-            // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
-            // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
+            // A v8 layer with nothing in the file packs its RAM experts at their exact sizes, with a free place of each
+            // size a home can leave in where there is RAM for them; without, the main card's homes stay pinned and only
+            // the ext_ copies follow use. A RAM tier that also holds the lead copies is packed the same way, as its layers
+            // differ in how many they hold. Any other layer has places that take any expert, one more where experts move.
             if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
-                ram_compact_[(size_t) l] = 1;
-                spare_[(size_t) l] = -1;
-                uint64_t off = 0;
-                for (int e = 0; e < n_expert_; ++e) {
-                    const size_t idx = (size_t) l * n_expert_ + (size_t) e;
-                    if (ram_idx_[idx] >= 0) {
-                        ram_compact_off_[idx] = off;
-                        off += blob_bytes_at(l, e);
-                    }
+                std::vector<uint64_t>& off = place_off_[(size_t) l];
+                off.push_back(0);
+                for (int e = 0; e < n_expert_; ++e)   // the places are numbered in the experts' order
+                    if (pinned(l, e)) off.push_back(off.back() + blob_bytes_at(l, e));
+                if (!home_swaps_) continue;
+                for (const uint64_t bytes : swap_sizes(l)) {
+                    free_places_[(size_t) l].push_back((int32_t) off.size() - 1);
+                    off.push_back(off.back() + bytes);
                 }
-                ram_compact_span_[(size_t) l] = off;
-            } else if (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) {
-                // Pure copies-only with no file spill: no GPU home is ever evicted to RAM and no file refill occurs.
-                spare_[(size_t) l] = -1;
-            } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+            } else if (ram_moves()) {
+                free_places_[(size_t) l].push_back(cover_);
             }
         }
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact bytes when spare_ is unused)
+    // the layout: one span per layer, its free places included
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
-        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * ((uint64_t) cover_ + extra_slot);
-        ram_total += core::ram_padded(span);
+        ram_total += core::ram_padded(ram_span(l));
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     // the mapping reaches the model's own cards only: an offloaded encoder/drafter card visible after them is no
@@ -212,12 +201,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // One range of addresses for all layers.  On Windows a reservation takes longer the more pinned memory lies below the
     // place it finds: 5 s in all when each layer of a 46 GiB tier reserved its own.  The range goes above a stretch that is
     // free again right after, where later reservations (the KV arrays) find theirs without passing the tier.
+    // A layer's mapping rounds up to a host granule. Use separate reservations if that can exceed its padded span.
     if (platform::kPreferHostVmm && ram_total > 0) {
-        constexpr uint64_t kBelow = 64ull << 30;
-        uint8_t* below = core::vmm::reserve(kBelow);
-        ram_range_ = core::vmm::reserve(ram_total);
-        ram_range_bytes_ = ram_total;
-        (void) core::vmm::release_range(below, kBelow);
+        const uint64_t granule = core::vmm::host_granularity();
+        if (granule && core::ram_padded(1) % granule == 0) {
+            constexpr uint64_t kBelow = 64ull << 30;
+            uint8_t* below = core::vmm::reserve(kBelow);
+            ram_range_ = core::vmm::reserve(ram_total);
+            ram_range_bytes_ = ram_total;
+            (void) core::vmm::release_range(below, kBelow);
+        }
     }
     int main_device = 0;
     const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
@@ -231,10 +224,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     };
     uint8_t* at = ram_range_;
     for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * ((uint64_t) cover_ + extra_slot);
+        const uint64_t span = ram_span(l);
         layers.push_back({span, at, beside ? std::make_shared<core::HostSpan>(at) : nullptr});
         if (!beside && !back(l, layers.back())) {
             err = s_.name + ": cannot allocate the RAM expert tier";
@@ -298,6 +289,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         }
     }
     return true;
+}
+
+uint64_t ExpertTier::committed_ram() const {
+    uint64_t n = 0;
+    if (ram_backing_.joinable()) return n;   // backed beside the reads: the start's only RAM tier
+    for (const core::RamAllocation& a : ram_allocations_)
+        if (a.allocation_pinned()) n += a.capacity();
+    return n;
 }
 
 bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
@@ -652,10 +651,7 @@ bool ExpertTier::land_ram(std::string& err) {
         platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
-    for (int l = 0; l < n_layers_; ++l)
-        loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                            ? ram_compact_span_[(size_t) l]
-                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+    for (int l = 0; l < n_layers_; ++l) loaded_bytes += held_bytes(l);
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;
@@ -778,8 +774,8 @@ int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uin
     return lo;
 }
 
-// The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the permanently pinned homes_.main:
-// ext_ is the dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
+// The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the start's homes_.main: ext_ is the
+// dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
 void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const {
     out.clear();
     if (N <= 0) return;
