@@ -48,6 +48,21 @@ void graph_cache() {
           "copied prefix needs a clamped window up to its floor");
     check(!Cache::position_ok(-1, block, 2048, 0) && Cache::position_ok(INT_MAX - block, block, 2048, 0) &&
               !Cache::position_ok(INT64_MAX, block, 2048, 0), "only representable positions use graphs");
+    check(Dflash2Drafter::graph_default_min_mib(false, false) == 450 &&
+              Dflash2Drafter::graph_default_min_mib(false, true) == 450, "batch draft graphs keep the 450 MiB floor");
+    check(Dflash2Drafter::graph_default_min_mib(true, true) == 256 &&
+              Dflash2Drafter::graph_default_min_mib(true, false) == 128, "solo draft graphs follow the driver floor");
+    constexpr size_t kMiB = 1048576ull;
+    check(Dflash2Drafter::graph_room_ok(384 * kMiB, Dflash2Drafter::graph_default_min_mib(true, true)) &&
+              !Dflash2Drafter::graph_room_ok(384 * kMiB, Dflash2Drafter::graph_default_min_mib(false, true)),
+          "mid-range free VRAM admits solo draft graph on paging drivers while holding back batch draft graphs");
+    check(!Dflash2Drafter::graph_room_ok(256 * kMiB - 1, Dflash2Drafter::graph_default_min_mib(true, true)) &&
+              Dflash2Drafter::graph_room_ok(256 * kMiB, Dflash2Drafter::graph_default_min_mib(true, true)) &&
+              !Dflash2Drafter::graph_room_ok(128 * kMiB - 1, Dflash2Drafter::graph_default_min_mib(true, false)) &&
+              Dflash2Drafter::graph_room_ok(128 * kMiB, Dflash2Drafter::graph_default_min_mib(true, false)),
+          "solo draft graph floor boundaries");
+    check(Dflash2Drafter::graph_room_ok(0, 0) && Dflash2Drafter::graph_room_ok(0, -1),
+          "non-positive floor disables the VRAM gate");
 }
 
 void plans() {
