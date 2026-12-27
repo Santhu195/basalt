@@ -19,6 +19,8 @@
 #include <immintrin.h>
 
 #include <bit>
+#include <cmath>
+#include <cstring>
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -115,10 +117,6 @@ BASALT_FORCEINLINE __m512 fma_one_tok(__m512 acc, const DecPair& dp, const TokPa
     return _mm512_fmadd_ps(_mm512_mul_ps(tok.d, dp.ws), _mm512_cvtepi32_ps(p), acc);
 }
 
-BASALT_FORCEINLINE void scale_add_one(float* p, __m512 v, __m512 s) {
-    _mm512_store_ps(p, _mm512_fmadd_ps(v, s, _mm512_load_ps(p)));
-}
-
 // Named ZMM accumulator fields (up to 8 tokens) so MSVC scalar-replaces every accumulator into registers without
 // allocating an indexable stack array.
 template <int NT>
@@ -146,29 +144,6 @@ struct TokAcc {
         if constexpr (NT >= 6) v5 = fma_one_tok(v5, dp, tk[5]);
         if constexpr (NT >= 7) v6 = fma_one_tok(v6, dp, tk[6]);
         if constexpr (NT >= 8) v7 = fma_one_tok(v7, dp, tk[7]);
-    }
-
-    BASALT_FORCEINLINE void fma_w(const __m512 w, const float* const* ff, int col) {
-        v0 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[0][col]), v0);
-        if constexpr (NT >= 2) v1 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[1][col]), v1);
-        if constexpr (NT >= 3) v2 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[2][col]), v2);
-        if constexpr (NT >= 4) v3 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[3][col]), v3);
-        if constexpr (NT >= 5) v4 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[4][col]), v4);
-        if constexpr (NT >= 6) v5 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[5][col]), v5);
-        if constexpr (NT >= 7) v6 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[6][col]), v6);
-        if constexpr (NT >= 8) v7 = _mm512_fmadd_ps(w, _mm512_set1_ps(ff[7][col]), v7);
-    }
-
-    template <int STRIDE>
-    BASALT_FORCEINLINE void scale_add_strip(const __m512 s, float (*acc_strip)[STRIDE], int off) const {
-        scale_add_one(acc_strip[0] + off, v0, s);
-        if constexpr (NT >= 2) scale_add_one(acc_strip[1] + off, v1, s);
-        if constexpr (NT >= 3) scale_add_one(acc_strip[2] + off, v2, s);
-        if constexpr (NT >= 4) scale_add_one(acc_strip[3] + off, v3, s);
-        if constexpr (NT >= 5) scale_add_one(acc_strip[4] + off, v4, s);
-        if constexpr (NT >= 6) scale_add_one(acc_strip[5] + off, v5, s);
-        if constexpr (NT >= 7) scale_add_one(acc_strip[6] + off, v6, s);
-        if constexpr (NT >= 8) scale_add_one(acc_strip[7] + off, v7, s);
     }
 
     BASALT_FORCEINLINE void store_hsum(float* dst) const {
@@ -359,7 +334,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
 // nonzero, so it reaches the outputs as it would in the dense rows.
 constexpr int kMaxGroups = kMaxN / 32;
 
-BASALT_FORCEINLINE __m512 decode_e8m0_half_16(const uint8_t* p) {
+inline __m512 decode_e8m0_half_16(const uint8_t* p) {
     const __m512i e = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) p));
     const __m512i normal = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(1)), 23);
     const __mmask16 sub_m = _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2));
@@ -368,222 +343,14 @@ BASALT_FORCEINLINE __m512 decode_e8m0_half_16(const uint8_t* p) {
     return _mm512_castsi512_ps(_mm512_mask_mov_epi32(normal, sub_m, sub));
 }
 
-BASALT_FORCEINLINE void pf_sparse_group(const uint8_t* w, size_t group_bytes, int n_embd, size_t col_stride,
-                                        int s0, int s_rows, size_t ch0_byte, int cg, uint32_t pm) {
-    const uint8_t* pg = w + (size_t) cg * group_bytes;
-    const uint8_t* pcols = pg + (size_t) n_embd + ch0_byte;
-    if (s_rows == 128) {
-        _mm_prefetch((const char*) (pg + (size_t) s0), _MM_HINT_T0);
-        _mm_prefetch((const char*) (pg + (size_t) s0 + 64), _MM_HINT_T0);
-        while (pm) {
-            const int pj = std::countr_zero(pm);
-            pm &= pm - 1;
-            _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
-        }
-        return;
-    }
-    for (int off = 0; off < s_rows; off += 64)
-        _mm_prefetch((const char*) (pg + (size_t) (s0 + off)), _MM_HINT_T0);
-    const size_t strip_col_bytes = (size_t) (s_rows >> 1);
-    while (pm) {
-        const int pj = std::countr_zero(pm);
-        pm &= pm - 1;
-        const uint8_t* pc = pcols + (size_t) pj * col_stride;
-        for (size_t bo = 0; bo < strip_col_bytes; bo += 64)
-            _mm_prefetch((const char*) (pc + bo), _MM_HINT_T0);
-    }
-}
-
-// Fast path for NT == 1, 128-row slice: keeps all 8 output accumulators in ZMM registers across every active group.
-BASALT_NOINLINE void sparse_down_128_t1(const uint8_t* w, int n_embd, size_t group_bytes, size_t col_stride,
-                                        const int* active_cg, const uint32_t* masks, int n_active, const float* ff0,
-                                        float* out0, int r0) {
-    const __m512i values512 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
-    const __m512i m4b512 = _mm512_set1_epi8(0x0f);
-    const __m512 z = _mm512_setzero_ps();
-    const size_t ch0_byte = (size_t) (r0 >> 6) * 32u;
-
-    __m512 a0 = z, a1 = z, a2 = z, a3 = z, a4 = z, a5 = z, a6 = z, a7 = z;
-
-    constexpr int kPfAhead = 3;
-    const int prime = n_active < kPfAhead ? n_active : kPfAhead;
-    for (int pi = 0; pi < prime; ++pi)
-        pf_sparse_group(w, group_bytes, n_embd, col_stride, r0, 128, ch0_byte, active_cg[pi], masks[pi]);
-
-    for (int ai = 0; ai < n_active; ++ai) {
-        if (ai + kPfAhead < n_active)
-            pf_sparse_group(w, group_bytes, n_embd, col_stride, r0, 128, ch0_byte, active_cg[ai + kPfAhead],
-                            masks[ai + kPfAhead]);
-        const int cg = active_cg[ai];
-        uint32_t mask = masks[ai];
-        const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
-        const uint8_t* cols = g_ptr + (size_t) n_embd + ch0_byte;
-
-        __m512 g0 = z, g1 = z, g2 = z, g3 = z, g4 = z, g5 = z, g6 = z, g7 = z;
-        while (mask) {
-            const int j = std::countr_zero(mask);
-            mask &= mask - 1;
-            const __m512i q = _mm512_loadu_si512((const void*) (cols + (size_t) j * col_stride));
-            const __m512i w_lo = _mm512_shuffle_epi8(values512, _mm512_and_si512(q, m4b512));
-            const __m512i w_hi = _mm512_shuffle_epi8(values512, _mm512_and_si512(_mm512_srli_epi16(q, 4), m4b512));
-            const __m512 a = _mm512_set1_ps(ff0[cg * 32 + j]);
-
-            g0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_lo))), a, g0);
-            g1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 1))), a, g1);
-            g2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_hi))), a, g2);
-            g3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 1))), a, g3);
-            g4 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 2))), a, g4);
-            g5 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 3))), a, g5);
-            g6 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 2))), a, g6);
-            g7 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 3))), a, g7);
-        }
-        const uint8_t* sc = g_ptr + (size_t) r0;
-        a0 = _mm512_fmadd_ps(g0, decode_e8m0_half_16(sc + 0), a0);
-        a1 = _mm512_fmadd_ps(g1, decode_e8m0_half_16(sc + 16), a1);
-        a2 = _mm512_fmadd_ps(g2, decode_e8m0_half_16(sc + 32), a2);
-        a3 = _mm512_fmadd_ps(g3, decode_e8m0_half_16(sc + 48), a3);
-        a4 = _mm512_fmadd_ps(g4, decode_e8m0_half_16(sc + 64), a4);
-        a5 = _mm512_fmadd_ps(g5, decode_e8m0_half_16(sc + 80), a5);
-        a6 = _mm512_fmadd_ps(g6, decode_e8m0_half_16(sc + 96), a6);
-        a7 = _mm512_fmadd_ps(g7, decode_e8m0_half_16(sc + 112), a7);
-    }
-
-    _mm512_storeu_ps(out0 + r0 + 0, a0);
-    _mm512_storeu_ps(out0 + r0 + 16, a1);
-    _mm512_storeu_ps(out0 + r0 + 32, a2);
-    _mm512_storeu_ps(out0 + r0 + 48, a3);
-    _mm512_storeu_ps(out0 + r0 + 64, a4);
-    _mm512_storeu_ps(out0 + r0 + 80, a5);
-    _mm512_storeu_ps(out0 + r0 + 96, a6);
-    _mm512_storeu_ps(out0 + r0 + 112, a7);
-}
-
-// Accumulate one 128-row slice [r_base, r_base + 128) for one active group's columns (NT == 1 or 2).
-// Kept out-of-line so its 16 ZMM accumulators get a clean register frame with zero stack spills.
-template <int NT, int STRIDE>
-BASALT_NOINLINE void sparse_group_128(const uint8_t* g_ptr, int n_embd, size_t col_stride, int cg, uint32_t mask,
-                                      int r_base, const float* const* ff, float (*acc_strip)[STRIDE], int off) {
-    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
-    const __m512i m4b = _mm512_set1_epi8(0x0f);
-    const uint8_t* cols = g_ptr + (size_t) n_embd + (size_t) (r_base >> 6) * 32u;
-    TokAcc<NT> g0, g1, g2, g3, g4, g5, g6, g7;
-    g0.zero(); g1.zero(); g2.zero(); g3.zero();
-    g4.zero(); g5.zero(); g6.zero(); g7.zero();
-
-    while (mask) {
-        const int j = std::countr_zero(mask);
-        mask &= mask - 1;
-        const __m512i q = _mm512_loadu_si512((const void*) (cols + (size_t) j * col_stride));
-        const __m512i w_lo = _mm512_shuffle_epi8(values, _mm512_and_si512(q, m4b));
-        const __m512i w_hi = _mm512_shuffle_epi8(values, _mm512_and_si512(_mm512_srli_epi16(q, 4), m4b));
-        const int col = cg * 32 + j;
-
-        g0.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_lo))), ff, col);
-        g1.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 1))), ff, col);
-        g2.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_hi))), ff, col);
-        g3.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 1))), ff, col);
-        g4.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 2))), ff, col);
-        g5.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 3))), ff, col);
-        g6.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 2))), ff, col);
-        g7.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 3))), ff, col);
-    }
-
-    const uint8_t* sc = g_ptr + (size_t) r_base;
-    g0.scale_add_strip(decode_e8m0_half_16(sc + 0), acc_strip, off + 0);
-    g1.scale_add_strip(decode_e8m0_half_16(sc + 16), acc_strip, off + 16);
-    g2.scale_add_strip(decode_e8m0_half_16(sc + 32), acc_strip, off + 32);
-    g3.scale_add_strip(decode_e8m0_half_16(sc + 48), acc_strip, off + 48);
-    g4.scale_add_strip(decode_e8m0_half_16(sc + 64), acc_strip, off + 64);
-    g5.scale_add_strip(decode_e8m0_half_16(sc + 80), acc_strip, off + 80);
-    g6.scale_add_strip(decode_e8m0_half_16(sc + 96), acc_strip, off + 96);
-    g7.scale_add_strip(decode_e8m0_half_16(sc + 112), acc_strip, off + 112);
-}
-
-// Accumulate one 64-row slice [r_base, r_base + 64) for one active group's columns (NT == 1..4: 4*NT <= 16 ZMMs).
-// Uses two 256-bit shuffles (no ymm->zmm cast) and named ZMM accumulators so nothing spills to stack.
-template <int NT, int STRIDE>
-BASALT_NOINLINE void sparse_group_64(const uint8_t* g_ptr, int n_embd, size_t col_stride, int cg, uint32_t mask,
-                                     int r_base, const float* const* ff, float (*acc_strip)[STRIDE], int off) {
-    const __m256i values256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const uint8_t* cols = g_ptr + (size_t) n_embd + (size_t) (r_base >> 6) * 32u;
-    TokAcc<NT> g0, g1, g2, g3;
-    g0.zero(); g1.zero(); g2.zero(); g3.zero();
-
-    while (mask) {
-        const int j = std::countr_zero(mask);
-        mask &= mask - 1;
-        const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
-        const __m256i w_lo = _mm256_shuffle_epi8(values256, _mm256_and_si256(q, m4b));
-        const __m256i w_hi = _mm256_shuffle_epi8(values256, _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b));
-        const int col = cg * 32 + j;
-
-        g0.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(w_lo))), ff, col);
-        g1.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(w_lo, 1))), ff, col);
-        g2.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(w_hi))), ff, col);
-        g3.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(w_hi, 1))), ff, col);
-    }
-
-    const uint8_t* sc = g_ptr + (size_t) r_base;
-    g0.scale_add_strip(decode_e8m0_half_16(sc + 0), acc_strip, off + 0);
-    g1.scale_add_strip(decode_e8m0_half_16(sc + 16), acc_strip, off + 16);
-    g2.scale_add_strip(decode_e8m0_half_16(sc + 32), acc_strip, off + 32);
-    g3.scale_add_strip(decode_e8m0_half_16(sc + 48), acc_strip, off + 48);
-}
-
-// Accumulate one 64-row slice [r_base, r_base + 64) in two 32-row halves (NT == 5..8: 2*NT <= 16 ZMMs, zero spills).
-// Each half consumes low or high nibbles of the same L1-hot 32-byte column slice.
-template <int NT, int STRIDE>
-BASALT_NOINLINE void sparse_group_64_wide(const uint8_t* g_ptr, int n_embd, size_t col_stride, int cg, uint32_t mask,
-                                          int r_base, const float* const* ff, float (*acc_strip)[STRIDE], int off) {
-    const __m256i values256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const uint8_t* cols = g_ptr + (size_t) n_embd + (size_t) (r_base >> 6) * 32u;
-    const uint8_t* sc = g_ptr + (size_t) r_base;
-
-    {   // low nibbles: rows [r_base, r_base + 32)
-        TokAcc<NT> g0, g1;
-        g0.zero(); g1.zero();
-        uint32_t m = mask;
-        while (m) {
-            const int j = std::countr_zero(m);
-            m &= m - 1;
-            const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
-            const __m256i w_i8 = _mm256_shuffle_epi8(values256, _mm256_and_si256(q, m4b));
-            const int col = cg * 32 + j;
-            g0.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(w_i8))), ff, col);
-            g1.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(w_i8, 1))), ff, col);
-        }
-        g0.scale_add_strip(decode_e8m0_half_16(sc + 0), acc_strip, off + 0);
-        g1.scale_add_strip(decode_e8m0_half_16(sc + 16), acc_strip, off + 16);
-    }
-    {   // high nibbles: rows [r_base + 32, r_base + 64)
-        TokAcc<NT> g0, g1;
-        g0.zero(); g1.zero();
-        uint32_t m = mask;
-        while (m) {
-            const int j = std::countr_zero(m);
-            m &= m - 1;
-            const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
-            const __m256i w_i8 = _mm256_shuffle_epi8(values256, _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b));
-            const int col = cg * 32 + j;
-            g0.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(w_i8))), ff, col);
-            g1.fma_w(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(w_i8, 1))), ff, col);
-        }
-        g0.scale_add_strip(decode_e8m0_half_16(sc + 32), acc_strip, off + 32);
-        g1.scale_add_strip(decode_e8m0_half_16(sc + 48), acc_strip, off + 48);
-    }
-}
-
-// Single-pass sparse W_down over [r0, r1): loops over active column groups on the outside within each row strip so
-// every 64-byte cache line (128 rows) of an active column is fetched once from DRAM across all NT tokens (NT <= 8),
-// and keeps inner-loop register pressure <= 24 ZMMs with zero stack spills.
 template <int NT>
-void sparse_down_rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
-                      int r0, int r1) {
+void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
+                     int r0, int r1) {
     const int n_groups = n_ff / 32;
     const size_t group_bytes = (size_t) n_embd * 17u;
     const size_t col_stride = (size_t) (n_embd >> 1);
+    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
+    const __m512i m4b = _mm512_set1_epi8(0x0f);
     const __m512 z = _mm512_setzero_ps();
 
     uint32_t masks[kMaxGroups];
@@ -604,64 +371,200 @@ void sparse_down_rows(const uint8_t* w, int n_embd, int n_ff, const float* const
         }
     }
 
-    if (n_active == 0) {
+    constexpr int kPfAhead = 3;
+    for (int r_base = r0; r_base < r1; r_base += 128) {
+        const size_t ch0_byte = (size_t) (r_base >> 6) * 32u;
+        __m512 acc[NT][8];
         for (int t = 0; t < NT; ++t)
-            for (int r = r0; r < r1; r += 16) _mm512_storeu_ps(out[t] + r, z);
-        return;
-    }
+            for (int k = 0; k < 8; ++k) acc[t][k] = z;
 
-    if constexpr (NT == 1) {
-        if (r1 - r0 == 128) {
-            sparse_down_128_t1(w, n_embd, group_bytes, col_stride, active_cg, masks, n_active, ff[0], out[0], r0);
-            return;
-        }
-    }
-
-    // Keep the strip's output accumulators hot in L1D (<= 16 KiB) while reading full 64B cache lines per column.
-    constexpr int kStripMax = NT <= 4 ? 768 : 384;
-    alignas(64) float acc_strip[NT][kStripMax];
-    constexpr int kPfAhead = NT <= 2 ? 3 : 2;
-
-    for (int s0 = r0; s0 < r1; s0 += kStripMax) {
-        const int s1 = (s0 + kStripMax < r1) ? (s0 + kStripMax) : r1;
-        const int s_rows = s1 - s0;
-        for (int t = 0; t < NT; ++t)
-            for (int r = 0; r < s_rows; r += 16) _mm512_store_ps(acc_strip[t] + r, z);
-
-        const size_t ch0_byte = (size_t) (s0 >> 6) * 32u;
+        const auto pf_group = [&](int idx) {
+            const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
+            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
+            _mm_prefetch((const char*) (pg + (size_t) r_base + 64), _MM_HINT_T0);
+            const uint8_t* pcols = pg + (size_t) n_embd + ch0_byte;
+            uint32_t pm = masks[idx];
+            while (pm) {
+                const int pj = std::countr_zero(pm);
+                pm &= pm - 1;
+                _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+            }
+        };
         const int prime = n_active < kPfAhead ? n_active : kPfAhead;
-        for (int pi = 0; pi < prime; ++pi)
-            pf_sparse_group(w, group_bytes, n_embd, col_stride, s0, s_rows, ch0_byte, active_cg[pi], masks[pi]);
+        for (int pi = 0; pi < prime; ++pi) pf_group(pi);
 
         for (int ai = 0; ai < n_active; ++ai) {
-            if (ai + kPfAhead < n_active)
-                pf_sparse_group(w, group_bytes, n_embd, col_stride, s0, s_rows, ch0_byte, active_cg[ai + kPfAhead],
-                                masks[ai + kPfAhead]);
+            if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
             const int cg = active_cg[ai];
-            const uint32_t mask = masks[ai];
-            const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
+            uint32_t mask = masks[ai];
 
-            int r_base = s0;
-            if constexpr (NT <= 2) {
-                for (; r_base + 128 <= s1; r_base += 128) {
-                    sparse_group_128<NT, kStripMax>(g_ptr, n_embd, col_stride, cg, mask, r_base, ff, acc_strip,
-                                                    r_base - s0);
+            const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
+            const uint8_t* cols = g_ptr + (size_t) n_embd + ch0_byte;
+            __m512 g[NT][8];
+            for (int t = 0; t < NT; ++t)
+                for (int k = 0; k < 8; ++k) g[t][k] = z;
+
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const __m512i q = _mm512_loadu_si512((const void*) (cols + (size_t) j * col_stride));
+                const __m512i lo = _mm512_and_si512(q, m4b);
+                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(q, 4), m4b);
+                const __m512i w_lo = _mm512_shuffle_epi8(values, lo);
+                const __m512i w_hi = _mm512_shuffle_epi8(values, hi);
+
+                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_lo)));
+                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 1)));
+                const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_hi)));
+                const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 1)));
+                const __m512 w4 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 2)));
+                const __m512 w5 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 3)));
+                const __m512 w6 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 2)));
+                const __m512 w7 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 3)));
+
+                const int col = cg * 32 + j;
+                for (int t = 0; t < NT; ++t) {
+                    const __m512 a = _mm512_set1_ps(ff[t][col]);
+                    g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
+                    g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
+                    g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
+                    g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
+                    g[t][4] = _mm512_fmadd_ps(w4, a, g[t][4]);
+                    g[t][5] = _mm512_fmadd_ps(w5, a, g[t][5]);
+                    g[t][6] = _mm512_fmadd_ps(w6, a, g[t][6]);
+                    g[t][7] = _mm512_fmadd_ps(w7, a, g[t][7]);
                 }
             }
-            for (; r_base + 64 <= s1; r_base += 64) {
-                if constexpr (NT <= 4) {
-                    sparse_group_64<NT, kStripMax>(g_ptr, n_embd, col_stride, cg, mask, r_base, ff, acc_strip,
-                                                   r_base - s0);
-                } else {
-                    sparse_group_64_wide<NT, kStripMax>(g_ptr, n_embd, col_stride, cg, mask, r_base, ff, acc_strip,
-                                                        r_base - s0);
-                }
+
+            const uint8_t* sc = g_ptr + (size_t) r_base;
+            const __m512 s0 = decode_e8m0_half_16(sc + 0);
+            const __m512 s1 = decode_e8m0_half_16(sc + 16);
+            const __m512 s2 = decode_e8m0_half_16(sc + 32);
+            const __m512 s3 = decode_e8m0_half_16(sc + 48);
+            const __m512 s4 = decode_e8m0_half_16(sc + 64);
+            const __m512 s5 = decode_e8m0_half_16(sc + 80);
+            const __m512 s6 = decode_e8m0_half_16(sc + 96);
+            const __m512 s7 = decode_e8m0_half_16(sc + 112);
+            for (int t = 0; t < NT; ++t) {
+                acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
+                acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
+                acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
+                acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+                acc[t][4] = _mm512_fmadd_ps(g[t][4], s4, acc[t][4]);
+                acc[t][5] = _mm512_fmadd_ps(g[t][5], s5, acc[t][5]);
+                acc[t][6] = _mm512_fmadd_ps(g[t][6], s6, acc[t][6]);
+                acc[t][7] = _mm512_fmadd_ps(g[t][7], s7, acc[t][7]);
             }
         }
 
+        for (int t = 0; t < NT; ++t) {
+            float* dst = out[t] + r_base;
+            for (int k = 0; k < 8; ++k) _mm512_storeu_ps(dst + k * 16, acc[t][k]);
+        }
+    }
+}
+
+template <int NT>
+void sparse_down_64(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
+                    int r0, int r1) {
+    const int n_groups = n_ff / 32;
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
+    const __m256i m4b = _mm256_set1_epi8(0x0f);
+    const __m512 z = _mm512_setzero_ps();
+
+    uint32_t masks[kMaxGroups];
+    int active_cg[kMaxGroups];
+    int n_active = 0;
+    for (int cg = 0; cg < n_groups; ++cg) {
+        uint32_t mask = 0;
+        for (int t = 0; t < NT; ++t) {
+            const float* fp = ff[t] + cg * 32;
+            const uint32_t m0 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp), z, _CMP_NEQ_UQ);
+            const uint32_t m1 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp + 16), z, _CMP_NEQ_UQ);
+            mask |= m0 | (m1 << 16);
+        }
+        if (mask != 0) {
+            masks[n_active] = mask;
+            active_cg[n_active] = cg;
+            ++n_active;
+        }
+    }
+
+    constexpr int kPfAhead = 2;
+    for (int r_base = r0; r_base < r1; r_base += 64) {
+        const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
+        __m512 acc[NT][4];
         for (int t = 0; t < NT; ++t)
-            for (int r = 0; r < s_rows; r += 16)
-                _mm512_storeu_ps(out[t] + s0 + r, _mm512_load_ps(acc_strip[t] + r));
+            for (int k = 0; k < 4; ++k) acc[t][k] = z;
+
+        const auto pf_group = [&](int idx) {
+            const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
+            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
+            const uint8_t* pcols = pg + (size_t) n_embd + ch_byte;
+            uint32_t pm = masks[idx];
+            while (pm) {
+                const int pj = std::countr_zero(pm);
+                pm &= pm - 1;
+                _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+            }
+        };
+        const int prime = n_active < kPfAhead ? n_active : kPfAhead;
+        for (int pi = 0; pi < prime; ++pi) pf_group(pi);
+
+        for (int ai = 0; ai < n_active; ++ai) {
+            if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
+            const int cg = active_cg[ai];
+            uint32_t mask = masks[ai];
+
+            const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
+            const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
+            __m512 g[NT][4];
+            for (int t = 0; t < NT; ++t)
+                for (int k = 0; k < 4; ++k) g[t][k] = z;
+
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
+                const __m256i lo = _mm256_and_si256(q, m4b);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+                const __m512i codes = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                const __m512i w_i8 = _mm512_shuffle_epi8(values, codes);
+
+                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_i8)));
+                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 1)));
+                const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 2)));
+                const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 3)));
+
+                const int col = cg * 32 + j;
+                for (int t = 0; t < NT; ++t) {
+                    const __m512 a = _mm512_set1_ps(ff[t][col]);
+                    g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
+                    g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
+                    g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
+                    g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
+                }
+            }
+
+            const uint8_t* sc = g_ptr + (size_t) r_base;
+            const __m512 s0 = decode_e8m0_half_16(sc + 0);
+            const __m512 s1 = decode_e8m0_half_16(sc + 16);
+            const __m512 s2 = decode_e8m0_half_16(sc + 32);
+            const __m512 s3 = decode_e8m0_half_16(sc + 48);
+            for (int t = 0; t < NT; ++t) {
+                acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
+                acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
+                acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
+                acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+            }
+        }
+
+        for (int t = 0; t < NT; ++t) {
+            float* dst = out[t] + r_base;
+            for (int k = 0; k < 4; ++k) _mm512_storeu_ps(dst + k * 16, acc[t][k]);
+        }
     }
 }
 
@@ -715,19 +618,25 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
 void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
-    for (int t0 = 0; t0 < nt; t0 += kMaxT) {
-        const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
+    constexpr int kSparseMaxT = 6;
+    const bool align128 = ((r1 - r0) % 128) == 0 && (r0 % 128) == 0;
+    for (int t0 = 0; t0 < nt; t0 += kSparseMaxT) {
+        const int k = nt - t0 < kSparseMaxT ? nt - t0 : kSparseMaxT;
         const float* const* f = ff + t0;
         float* const* o = out + t0;
-        switch (k) {
-            case 1: sparse_down_rows<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 2: sparse_down_rows<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 3: sparse_down_rows<3>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 4: sparse_down_rows<4>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 5: sparse_down_rows<5>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 6: sparse_down_rows<6>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 7: sparse_down_rows<7>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            default: sparse_down_rows<8>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+        if (align128 && k == 1) {
+            sparse_down_128<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+        } else if (align128 && k == 2) {
+            sparse_down_128<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+        } else {
+            switch (k) {
+                case 1: sparse_down_64<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 2: sparse_down_64<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 3: sparse_down_64<3>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 4: sparse_down_64<4>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 5: sparse_down_64<5>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                default: sparse_down_64<6>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+            }
         }
     }
 }
