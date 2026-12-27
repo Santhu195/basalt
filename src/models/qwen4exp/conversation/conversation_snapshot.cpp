@@ -4,6 +4,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
@@ -350,7 +351,13 @@ ConversationBytes conversation_bytes_over_ring(ConversationBytes base, const voi
 
 namespace {
 // After the authoritative pools are written: the resident copies refill from them before any attention reads.
-bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                     bool keep_q8_synced = false) {
+    if (!keep_q8_synced && st.idx_q8 != nullptr) {
+        st.idx_q8_synced_h = 0;
+        st.idx_q8_dev_dirty = false;
+        if (st.idx_q8_synced != nullptr) cudaMemsetAsync(st.idx_q8_synced, 0, 4, nullptr);
+    }
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
     if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, nullptr);
@@ -489,7 +496,69 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
         }
     }
-    return settle_resident(to, g, upto, error);
+    bool keep_q8_synced = false;
+    if (index && to.idx_q8 != nullptr && from.idx_q8 != nullptr && from.idx_q8_synced_h > 0) {
+        uint64_t shared = 0, ptr_off = 0;
+        if (from.idx_q8_arena != nullptr && to.idx_q8_arena != nullptr)
+            shared = from.idx_q8_arena->shared_prefix_for_ptr(*to.idx_q8_arena, from.idx_q8, to.idx_q8, ptr_off);
+        if (shared > 0) {
+            const size_t page = (size_t) basalt::kernels::kQsaDecQ8RowBytes;
+            const size_t ch = (size_t) basalt::kernels::kQsaDecQ8ChunkBlocks;
+            const size_t from_stride = (size_t) from.idx_q8_stride, to_stride = (size_t) to.idx_q8_stride;
+            const size_t n_blks = (size_t) std::min<int64_t>(from.idx_q8_synced_h,
+                                                             upto / basalt::kernels::qsa_real_shapes().idx_block);
+            const size_t ch_bytes = ch * page;
+            const size_t from_ch_stride = ch * from_stride, to_ch_stride = ch * to_stride;
+            const size_t n_chunks = (n_blks + ch - 1) / ch;
+            size_t c = 0;
+            if (from_stride == to_stride) {
+                while (c < n_chunks) {
+                    const size_t cnt = std::min(ch, n_blks - c * ch);
+                    const uint64_t c_off = ptr_off + (uint64_t) c * from_ch_stride;
+                    if (c_off + (uint64_t) cnt * page <= shared) { ++c; continue; }
+                    if (c_off < shared) {
+                        const size_t skip = (size_t) (shared - c_off);
+                        const size_t rem = cnt * page - skip;
+                        if (!transfer(to.idx_q8 + c * to_ch_stride + skip,
+                                      from.idx_q8 + c * from_ch_stride + skip, rem, error))
+                            return false;
+                        ++c;
+                    }
+                    break;
+                }
+            }
+            if (c < n_chunks) {
+                const size_t full_chunks = n_blks / ch;
+                if (from_stride == page && to_stride == page) {
+                    const size_t rem_blks = n_blks - c * ch;
+                    if (!transfer(to.idx_q8 + c * ch_bytes, from.idx_q8 + c * ch_bytes, rem_blks * page, error))
+                        return false;
+                } else {
+                    if (c < full_chunks) {
+                        const cudaError_t e = cudaMemcpy2D(to.idx_q8 + c * to_ch_stride, to_ch_stride,
+                                                           from.idx_q8 + c * from_ch_stride, from_ch_stride,
+                                                           ch_bytes, full_chunks - c, cudaMemcpyDefault);
+                        if (e != cudaSuccess) {
+                            error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+                            return false;
+                        }
+                    }
+                    const size_t tail_c = std::max(c, full_chunks);
+                    if (tail_c < n_chunks) {
+                        const size_t rem = n_blks - tail_c * ch;
+                        if (!transfer(to.idx_q8 + tail_c * to_ch_stride,
+                                      from.idx_q8 + tail_c * from_ch_stride, rem * page, error))
+                            return false;
+                    }
+                }
+            }
+            to.idx_q8_synced_h = (int64_t) n_blks;
+            to.idx_q8_dev_dirty = false;
+            basalt::kernels::qsa_idx_q8_set_synced(to.idx_q8_synced, (int32_t) n_blks, nullptr);
+            keep_q8_synced = true;
+        }
+    }
+    return settle_resident(to, g, upto, error, keep_q8_synced);
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
