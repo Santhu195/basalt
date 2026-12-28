@@ -528,6 +528,14 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
+    if (cache_rows > 0) {
+        bool known = false;
+        const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+        if (known && cache_index_bytes((uint32_t) cache_rows) > std::max(budget, kIndexGuardFloor)) {
+            err = "PleReader: not enough RAM for --ple-row-cache";
+            return false;
+        }
+    }
     // the table is a section of the model file, which the expert source maps and the loaders read
     if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true, buffered)) return false;
     impl_->row_bytes = row_bytes;
