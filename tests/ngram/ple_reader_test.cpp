@@ -12,6 +12,7 @@
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -88,49 +89,51 @@ int selftest(const std::string& dir, uint32_t rb) {
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
-    for (uint64_t cache : {0ull, 4096ull}) {
-        for (uint32_t inflight : {1u, 8u, 64u}) {
-            ng::PleReader rd;
-            std::string err;
-            CHECK(rd.open(path, HEADER, N, inflight, cache, err, rb), "open: %s", err.c_str());
-            // decode-shaped tickets: 16 random rows
-            for (int t = 0; t < 200; ++t) {
-                std::vector<uint32_t> rows(16);
-                for (auto& r : rows) r = rng() % N;
-                check_rows(rd, rows, N, rb, "decode");
+    for (bool buffered : {false, true}) {
+        for (uint64_t cache : {0ull, 4096ull}) {
+            for (uint32_t inflight : {1u, 8u, 64u}) {
+                ng::PleReader rd;
+                std::string err;
+                CHECK(rd.open(path, HEADER, N, inflight, cache, err, rb, buffered), "open: %s", err.c_str());
+                // decode-shaped tickets: 16 random rows
+                for (int t = 0; t < 200; ++t) {
+                    std::vector<uint32_t> rows(16);
+                    for (auto& r : rows) r = rng() % N;
+                    check_rows(rd, rows, N, rb, "decode");
+                }
+                // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
+                std::vector<uint32_t> straddle;
+                for (uint32_t r = 0; r < N && straddle.size() < 64; ++r) {
+                    const uint64_t a = HEADER + (uint64_t) r * rb;
+                    if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
+                }
+                check_rows(rd, straddle, N, rb, "straddle");
+                // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
+                check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
+                // a prefill-shaped ticket much larger than the in-flight window
+                std::vector<uint32_t> bulk(20000);
+                for (auto& r : bulk) r = rng() % N;
+                check_rows(rd, bulk, N, rb, "bulk");
+                // two tickets in flight at once, collected in reverse order
+                std::vector<uint32_t> a(16), b(16);
+                for (auto& r : a) r = rng() % N;
+                for (auto& r : b) r = rng() % N;
+                std::vector<uint8_t> oa(16 * rb), ob(16 * rb);
+                const auto ta = rd.issue(a.data(), 16, oa.data());
+                const auto tb = rd.issue(b.data(), 16, ob.data());
+                CHECK(rd.collect(tb, err) && rd.collect(ta, err), "two tickets: %s", err.c_str());
+                std::vector<uint8_t> want(rb);
+                for (int i = 0; i < 16; ++i) {
+                    expected_row(a[i], rb, want.data());
+                    CHECK(!std::memcmp(want.data(), &oa[i * rb], rb), "ticket a row %d", i);
+                    expected_row(b[i], rb, want.data());
+                    CHECK(!std::memcmp(want.data(), &ob[i * rb], rb), "ticket b row %d", i);
+                }
+                if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
+                CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
             }
-            // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
-            std::vector<uint32_t> straddle;
-            for (uint32_t r = 0; r < N && straddle.size() < 64; ++r) {
-                const uint64_t a = HEADER + (uint64_t) r * rb;
-                if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
-            }
-            check_rows(rd, straddle, N, rb, "straddle");
-            // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
-            check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
-            // a prefill-shaped ticket much larger than the in-flight window
-            std::vector<uint32_t> bulk(20000);
-            for (auto& r : bulk) r = rng() % N;
-            check_rows(rd, bulk, N, rb, "bulk");
-            // two tickets in flight at once, collected in reverse order
-            std::vector<uint32_t> a(16), b(16);
-            for (auto& r : a) r = rng() % N;
-            for (auto& r : b) r = rng() % N;
-            std::vector<uint8_t> oa(16 * rb), ob(16 * rb);
-            const auto ta = rd.issue(a.data(), 16, oa.data());
-            const auto tb = rd.issue(b.data(), 16, ob.data());
-            CHECK(rd.collect(tb, err) && rd.collect(ta, err), "two tickets: %s", err.c_str());
-            std::vector<uint8_t> want(rb);
-            for (int i = 0; i < 16; ++i) {
-                expected_row(a[i], rb, want.data());
-                CHECK(!std::memcmp(want.data(), &oa[i * rb], rb), "ticket a row %d", i);
-                expected_row(b[i], rb, want.data());
-                CHECK(!std::memcmp(want.data(), &ob[i * rb], rb), "ticket b row %d", i);
-            }
-            if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
-            CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
-    }
+        }
     // uint64 wraparound bounds checks in open() and straddle-tail page deduplication
     {
         ng::PleReader rd;
@@ -702,6 +705,27 @@ int window_prefetch_check(const std::string& dir) {
 
 }  // namespace
 
+// A valid --ple-row-cache that does not fit the RAM budget must be refused before the eager index is
+// allocated, in both direct and buffered modes (this check is shared by qwen4exp, hy4flash and deepseek41).
+// Pin the reserve so the test is deterministic on roomy hosts as well as constrained ones.
+int guard_check(const std::string& dir) {
+    const std::string path = dir + "/ple_reader_guard.bin";
+    if (!make_table(path, 16, ng::ROW_BYTES)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
+    const uint64_t old_reserve = basalt::platform::ram_reserve();
+    basalt::platform::set_ram_reserve(UINT64_MAX);   // budget 0 -> guard floor 1 MiB
+    for (bool buffered : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(!rd.open(path, HEADER, 16, 8, 1ull << 20, err, ng::ROW_BYTES, buffered)
+              && err.find("not enough RAM") != std::string::npos,
+              "row cache over budget must be refused (buffered=%d): %s", (int) buffered, err.c_str());
+        CHECK(!rd.is_open(), "refused open left PleReader open");
+    }
+    basalt::platform::set_ram_reserve(old_reserve);
+    std::remove(path.c_str());
+    return g_fail;
+}
+
 int main(int argc, char** argv) {
     std::string gguf, dir = std::filesystem::temp_directory_path().string(), tokens;
     int rows = 20000;
@@ -737,8 +761,10 @@ int main(int argc, char** argv) {
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
         const int window = window_prefetch_check(dir);
+        const int guard = guard_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm
+               : window != 0 ? window : guard;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");
