@@ -57,6 +57,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     using namespace basalt::kernels;
     const int n = T;
     stamp(l, 0);
+    if (l == 0 && v_.fork_offsets(n)) v_.fork_ready_[n] = true;
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -117,6 +118,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pa.key = ple_side ? v_.ple_key_ : v_.xn_;
         pa.value = ple_side ? v_.ple_val_ : v_.z_;
         pa.history = v_.batch_rec_ ? v_.ple_work_ : ss.ple.hist; pa.segs = v_.batch_rec_ ? v_.segb_ : nullptr;
+        if (auto* dep = v_.fork_offsets(n)) pa.last_depth = dep + n - 1;
         pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
         try {
             native_ple_window(pa, ss.ple.w, cs);
@@ -199,9 +201,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
             ma.in_place = n == 1 && v_.gdn_in_place_;
             ma.rec_flags = v_.mid_rec_flags_;
+            if (auto* dep = v_.fork_offsets(n)) ma.last_depth = dep + n - 1;
             mid_ok = mid_chain_supported(ma);
         }
     }
+    if (v_.fork_offsets(n) && !is_qsa_layer(g, l) && (!mid_ok || ma.type_q != kNativeI8Row))
+        v_.fork_ready_[n] = false;
     if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
         std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];
         const size_t gi = (size_t) gdn_idx[(size_t) l];
@@ -443,6 +448,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
+    packed_xh = false;
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
@@ -467,6 +473,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
             }
             if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
+                packed_xh = n > 1 && v_.tile_type(l) == 40;
+                if (packed_xh) pa.xh = v_.xh16_;
                 native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
                                              (const uint16_t*) w_gi->data, v_.sh_g_, v_.ids_, v_.w_, n, g.norm_topk, pa,
                                              v_.route_done_, cs);
