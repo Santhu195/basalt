@@ -802,8 +802,9 @@ void ram_guard_pause(bool paused) {
 }
 
 void ram_guard_refresh() {
-    std::lock_guard<std::mutex> judge(g_judge_mu);
-    if (!g_guard_on.load() || RamGuardEpoch::paused(g_guard_epoch.sample())) return;
+    RamGuardState& g = ram_guard();
+    std::lock_guard<std::mutex> judge(g.judge_mu);
+    if (!g.on.load() || RamGuardEpoch::paused(g.epoch.sample())) return;
     HostMemory hm;
     const bool have_hm = read_host_available_memory(hm, "", "", "", "");
     guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
