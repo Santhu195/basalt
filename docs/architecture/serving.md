@@ -138,7 +138,7 @@ each session was restored from and the first token the session has rewritten sin
 conversation from its slot, the park reuses the image's buffers up to that token instead of dropping them. The park copies
 the whole conversation in these cases:
 
-- The image has left the cache, or it may still serve another conversation.
+- The image has left the cache or its deepest checkpoint has rotated out of the outgoing chain.
 - The session's cells were overwritten.
 - The RAM budget or the free RAM needs the image's bytes for the new capture.
 - The slot was idle when it was parked.
@@ -151,9 +151,10 @@ for the rows in the conversation's picture keys, so a picture the engine has rea
 alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
 pictures, however many the history holds.
 
-If the engine rejects a named media file with `bad embeddings file`, check the engine version in `/props`
-(`build_info`). Releases before 0.11.0 cannot read the `SVI1` header. Install the matching release binaries
-or rebuild the engine when updating the Python server.
+If the engine rejects a named media file with `bad embeddings file`, or the model sees portrait photos on their side,
+check the engine version in `/props` (`build_info`). Releases before 0.11.0 cannot read the `SVI1` header, and an engine
+older than the server may not turn a photo by its EXIF tag. Install the matching release binaries or rebuild the engine
+when updating the Python server.
 
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
@@ -161,6 +162,19 @@ and the server sends the request again with those rows, from its cache or encode
 
 When the same picture appears several times in a batch, `--debug` reports the encoding time once.
 Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
+
+With batch slots a model says when other conversations may go on while a request's pictures are encoded (`encode_turns`):
+
+| `encode_turns` | Their windows run | Used by |
+| --- | --- | --- |
+| `None`, the default | once all the pictures are encoded | |
+| `BetweenImages` | before each picture; a video is one piece | Qwen4-35B-A3B on one card |
+| `InsideImage` | every few layers of the encoder, in a video too | Muse Glimmer on one card |
+
+Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long prompt read does. The server weighs it in
+tokens, and sends `EYIELD` when a request under half of that waits. The engine ends the encode with the pictures or video
+groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
+frames stay in RAM until its encode goes on.
 
 ### Image embedding handles
 

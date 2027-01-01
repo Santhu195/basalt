@@ -183,12 +183,11 @@ public:
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
-    /// First-tier reclaimable bytes: every parked conversation's, idle slots' included - a global accounting lets
-    /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract),
+    /// What dropping every parked conversation, idle slots' included, takes off the budget.  Retained K/V is excluded,
     /// and so is what reserve_return keeps.
     size_t evictable_bytes() const { return bytes_ - kept_bytes(); }
-    /// The RAM it gives back: a running state counts once, and not at all while something else holds it too or its
-    /// block is one the checkpoint pool keeps.
+    /// The RAM it gives back: a running state counts once, and not at all while something else holds it too (a park
+    /// that reserve_return keeps, for one) or its block is one the checkpoint pool keeps.
     size_t reclaimable_bytes() const;
     size_t evictions() const { return evictions_; }
     /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
