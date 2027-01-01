@@ -1,7 +1,7 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 // table preamble 3557 sha256 ae4442590b8ed6369c176ddb799da725c1dfa5fc0ecec55536da84e8ec6db305
 //
-// table engine 74963 sha256 8117979c1dd3b00e427c6e9f2cd66db53d21f679069bb590e9df09bee6de8d03
+// table engine 75078 sha256 215751058b99c38426a182db5c0e9b30a8754fe284662cea2693136a737b7a67
 //
 // table server 33829 sha256 15a9218108794b653d53776d064dcba2d281b36e7f911c20d01e4b1454d76941
 //
@@ -21,7 +21,7 @@
 BASALT_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(adapter, "--adapter", String, false, false, 0x603, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(adapter, "--adapter", String, false, false, 0x613, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(checkpoint_pool_mib, "--checkpoint-pool-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(commit_budget_mode, "--commit-budget-mode", Choice, true, false, 0x0, 0x0, 0, "system|physical-only", "--commit-budget-mode: system or physical-only", "basalt")
 BASALT_FLAG(commit_reserve_mib, "--commit-reserve-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
