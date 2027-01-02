@@ -1,6 +1,7 @@
 """An engine probe's timeout or spawn failure is retried before it refuses a model or keeps a flag it lacks."""
 from __future__ import annotations
 
+import errno
 import json
 import subprocess
 import sys
@@ -47,6 +48,31 @@ class ProbeRetryTest(unittest.TestCase):
         with mock.patch.object(vision.subprocess, "run", side_effect=flaky):
             self.assertTrue(vision.flag_refused("engine", "model.basalt", ["--no-such-flag"]))
         self.assertEqual(len(calls), 2)
+
+    def test_a_bad_engine_path_or_permission_is_not_retried(self):
+        for error in (FileNotFoundError, NotADirectoryError, PermissionError, IsADirectoryError):
+            with self.subTest(error=error), mock.patch.object(vision.subprocess, "run", side_effect=error) as run, \
+                    mock.patch.object(vision.time, "sleep") as sleep:
+                with self.assertRaises(error):
+                    vision._run_probe(["probe"])
+                run.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_an_invalid_executable_format_is_not_retried(self):
+        error = OSError(errno.ENOEXEC, "Exec format error")
+        with mock.patch.object(vision.subprocess, "run", side_effect=error) as run, \
+                mock.patch.object(vision.time, "sleep") as sleep:
+            with self.assertRaises(OSError) as raised:
+                vision._run_probe(["probe"])
+        self.assertIs(raised.exception, error)
+        run.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_a_transient_spawn_error_still_retries(self):
+        done = subprocess.CompletedProcess(["probe"], 0)
+        with mock.patch.object(vision.subprocess, "run", side_effect=[BlockingIOError(errno.EAGAIN, "busy"), done]) as run:
+            self.assertIs(vision._run_probe(["probe"]), done)
+        self.assertEqual(run.call_count, 2)
 
     def test_a_probe_that_never_answers_raises_after_the_last_attempt(self):
         calls = []
